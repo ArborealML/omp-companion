@@ -1,0 +1,8 @@
+node_modules/
+.DS_Store
+*.log
+build/
+dist/
+.dart_tool/
+bin/
+obj/
