@@ -41,19 +41,40 @@ jobs:
           Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile bun.zip
           if ((Get-FileHash bun.zip).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Mismatched test runtime' }
           Expand-Archive bun.zip -DestinationPath .
-          $root = (New-Item -Type Directory -Path "$env:RUNNER_TEMP\Arbalest Test").FullName
+      - name: Exercise the package as a standard Windows user
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $name = 'ArbalestTest'
+          $pw = ConvertTo-SecureString ("Aa1!" + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $account = New-LocalUser -Name $name -Password $pw
+          Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
+          icacls . /grant "${name}:(OI)(CI)RX"
+          $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $pw)
+          @'
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $root = (New-Item -Type Directory -Path "$env:USERPROFILE\Arbalest Test").FullName
           $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
           icacls $root /inheritance:r /grant:r "${user}:(OI)(CI)F"
-          foreach ($name in 'TEMP','TMP','USERPROFILE','HOME','APPDATA','LOCALAPPDATA') { "$name=$root" >> $env:GITHUB_ENV }
-      - name: Check the bundled CLI
-        run: .\OMP-Companion\omp.exe --smoke-test
-      - name: Test native storage, exclusive ownership and local administration
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        run: .\windows_host.exe --test-threads=1
+          if ($LASTEXITCODE -or (Get-Acl $root).Owner -ne $user) { throw 'Expected user-owned private storage' }
+          foreach ($name in 'TEMP','TMP','HOME','APPDATA','LOCALAPPDATA') { Set-Item "Env:$name" $root }
+          .\windows_host.exe --test-threads=1
+          $native = $LASTEXITCODE
+          .\OMP-Companion\omp.exe --smoke-test
+          $cli = $LASTEXITCODE
+          .\bun-windows-x64\bun.exe --no-env-file setup.ts --hub .\OMP-Companion\omp-hub.exe --omp .\OMP-Companion\omp.exe
+          $setup = $LASTEXITCODE
+          Write-Host "Exit codes: native=$native CLI=$cli setup=$setup"
+          if ($native -or $cli -or $setup) { exit 1 }
+          '@ | Set-Content .\test.ps1
+          $job = Start-Process "$PSHOME\pwsh.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $pwd -ArgumentList '-NoProfile -File test.ps1' -RedirectStandardOutput test.out -RedirectStandardError test.err -PassThru
+          if (!$job.WaitForExit(180000)) { throw 'Standard-user qualification timed out' }
+          Get-Content test.out, test.err
+          exit $job.ExitCode
       - name: Open the desktop window
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
-          $app = Start-Process .\OMP-Companion\OMPCompanion.exe -PassThru
+          $app = Start-Process .\OMP-Companion\OMPCompanion.exe -NoNewWindow -RedirectStandardError desktop.err -PassThru
           try {
             $deadline = [DateTime]::UtcNow.AddSeconds(30)
             do {
@@ -65,7 +86,5 @@ jobs:
             Write-Output 'PASS: responsive Arbalest window'
           } finally {
             if (!$app.HasExited) { $app.Kill() }
+            Get-Content desktop.err
           }
-      - name: Test provider setup, workspace approval, chat and recovery on loopback
-        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
-        run: .\bun-windows-x64\bun.exe --no-env-file setup.ts --hub .\OMP-Companion\omp-hub.exe --omp .\OMP-Companion\omp.exe
