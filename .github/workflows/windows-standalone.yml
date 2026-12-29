@@ -26,8 +26,8 @@ jobs:
           $inputs = @{
             'Arbalest-Windows-x64-host-qualification.zip' = '5623c7ee1a207619628f9f9b06795c654e9ff7b8f8879748facbc86853f15dd5'
             'host-pipe1.exe' = '1331d5585162279f469d728446f24ece58f6c77771e300b9e37b4396d3794a4e'
-            'hub-pipe1.exe' = '17e5dd6ab13cb9f9035096f1856d57f02a5e579bdbecf2f76682dffe691d806b'
-            'setup-pipe1.ts' = '3e9ab6beebda34555b83607c1ce7b0077e8c10d30ea051244a52de2311cf1052'
+            'hub-probe2.exe' = '0046229755cad0060866aff44db47d77e82f1312ede89ab599acdff061671d23'
+            'setup-probe2.ts' = 'e277c67c67437ce3f9ec7795abb18b038fda3d5cbfadece75fc74847acd1d572'
           }
           foreach ($name in $inputs.Keys) {
             $asset = $release.assets | Where-Object name -eq $name
@@ -39,9 +39,9 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Expand-Archive Arbalest-Windows-x64-host-qualification.zip -DestinationPath .
-          Copy-Item hub-pipe1.exe .\OMP-Companion\omp-hub.exe -Force
+          Copy-Item hub-probe2.exe .\OMP-Companion\omp-hub.exe -Force
           Rename-Item host-pipe1.exe windows_host.exe
-          Rename-Item setup-pipe1.ts setup.ts
+          Rename-Item setup-probe2.ts setup.ts
           Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile bun.zip
           if ((Get-FileHash bun.zip).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Mismatched test runtime' }
           Expand-Archive bun.zip -DestinationPath .
