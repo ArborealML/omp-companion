@@ -24,10 +24,10 @@ jobs:
           $release = gh api repos/$env:GITHUB_REPOSITORY/releases/502090978 | ConvertFrom-Json
           if (!$release.draft) { throw 'Expected an unpublished test bundle' }
           $inputs = @{
-            'Arbalest-standalone-61.zip' = 'dd192851726506d7a47e9e39304767d210c0443444420b8ffdf2e8024f0da7bf'
-            'host-61.exe' = '5653f0aa9c742ecacb42fb669dfe1e22f87a065c686fa27a254abfa460c2269c'
+            'Arbalest-standalone-61-final.zip' = 'bda9f32e628b1c86b79c7b89d5e3845a58d283ce210f9a05982ac847cfc3aa7c'
+            'host-61-final.exe' = 'dbe1e4d5f2bf10b4a501c19582c8156f68cd75aa1c508e13bbd52ac07c6d5b3b'
             'setup-61.ts' = '9bd9282605bea38618242a592265df361d9e684d37eecffb4d0320a0952eff6a'
-            'desktop-61.exe' = 'ac90f7bb4f61640f10a378c67854c253cade3189bc91e7a35ad1d8fea160ed43'
+            'desktop-61-final.exe' = 'a47d272102a6e2778c0d8ff31cd9bfa4fff97e3db66c82b8aa1163c15825bc2e'
           }
           foreach ($name in $inputs.Keys) {
             $asset = $release.assets | Where-Object name -eq $name
@@ -38,10 +38,10 @@ jobs:
         id: prepare
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          Expand-Archive Arbalest-standalone-61.zip -DestinationPath .
-          Rename-Item host-61.exe windows_host.exe
+          Expand-Archive Arbalest-standalone-61-final.zip -DestinationPath .
+          Rename-Item host-61-final.exe windows_host.exe
           Rename-Item setup-61.ts setup.ts
-          Rename-Item desktop-61.exe desktop-check.exe
+          Rename-Item desktop-61-final.exe desktop-check.exe
           Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile bun.zip
           if ((Get-FileHash bun.zip).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Mismatched test runtime' }
           Expand-Archive bun.zip -DestinationPath .
@@ -68,7 +68,7 @@ jobs:
           .\windows_host.exe --test-threads=1
           $native = $LASTEXITCODE
           # Install as the test user, not the runner's administrator.
-          Expand-Archive Arbalest-standalone-61.zip -DestinationPath $root
+          Expand-Archive Arbalest-standalone-61-final.zip -DestinationPath $root
           $app = "$root\OMP-Companion"
           & "$app\omp.exe" --smoke-test
           $cli = $LASTEXITCODE
