@@ -24,10 +24,10 @@ jobs:
           $release = gh api repos/$env:GITHUB_REPOSITORY/releases/502090978 | ConvertFrom-Json
           if (!$release.draft) { throw 'Expected an unpublished test bundle' }
           $inputs = @{
-            'Arbalest-Windows-x64-host-qualification.zip' = '5623c7ee1a207619628f9f9b06795c654e9ff7b8f8879748facbc86853f15dd5'
+            'Arbalest-standalone-58.zip' = '701fd2af8fa1e51134fa566ec3669b41b350d068d5ea55959cbb23383bcd92b9'
             'host-pipe1.exe' = '1331d5585162279f469d728446f24ece58f6c77771e300b9e37b4396d3794a4e'
-            'hub-timing.exe' = '2ab10a1565acd5c938ebaa90c4bf80ccd9387b4999a25ef36af92973149790fa'
-            'setup-timing.ts' = '6cac00f9040750caac8c2f45d8137b6a66da80470f7046411582b836e13de95f'
+            'setup-win58.ts' = '6cf5b97eb3dbf64846bcb7d4293b375f64a87cc9114f47ff1208becf6be0eec4'
+            'desktop-check.exe' = 'dce50a8b4bf751da6a21b7a44f902c242107a63503bc52603f43e7f78d2809c1'
           }
           foreach ($name in $inputs.Keys) {
             $asset = $release.assets | Where-Object name -eq $name
@@ -38,10 +38,9 @@ jobs:
         id: prepare
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          Expand-Archive Arbalest-Windows-x64-host-qualification.zip -DestinationPath .
-          Copy-Item hub-timing.exe .\OMP-Companion\omp-hub.exe -Force
+          Expand-Archive Arbalest-standalone-58.zip -DestinationPath .
           Rename-Item host-pipe1.exe windows_host.exe
-          Rename-Item setup-timing.ts setup.ts
+          Rename-Item setup-win58.ts setup.ts
           Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile bun.zip
           if ((Get-FileHash bun.zip).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Mismatched test runtime' }
           Expand-Archive bun.zip -DestinationPath .
@@ -67,15 +66,21 @@ jobs:
           foreach ($name in 'TEMP','TMP','USERPROFILE','HOME','APPDATA','LOCALAPPDATA') { Set-Item "Env:$name" $root }
           .\windows_host.exe --test-threads=1
           $native = $LASTEXITCODE
-          .\OMP-Companion\omp.exe --smoke-test
+          # Install as the test user, not the runner's administrator.
+          Expand-Archive Arbalest-standalone-58.zip -DestinationPath $root
+          $app = "$root\OMP-Companion"
+          & "$app\omp.exe" --smoke-test
           $cli = $LASTEXITCODE
-          .\bun-windows-x64\bun.exe --no-env-file setup.ts --hub .\OMP-Companion\omp-hub.exe --omp .\OMP-Companion\omp.exe
+          .\bun-windows-x64\bun.exe --no-env-file setup.ts --hub "$app\omp-hub.exe" --omp "$app\omp.exe"
           $setup = $LASTEXITCODE
-          Write-Host "Exit codes: native=$native CLI=$cli setup=$setup"
-          if ($native -or $cli -or $setup) { exit 1 }
+          Copy-Item .\desktop-check.exe $app
+          & "$app\desktop-check.exe"
+          $desktop = $LASTEXITCODE
+          Write-Host "Exit codes: native=$native CLI=$cli setup=$setup desktop=$desktop"
+          if ($native -or $cli -or $setup -or $desktop) { exit 1 }
           '@ | Set-Content .\test.ps1
           $job = Start-Process "$PSHOME\pwsh.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $pwd -ArgumentList '-NoProfile -File test.ps1' -RedirectStandardOutput test.out -RedirectStandardError test.err -PassThru
-          if (!$job.WaitForExit(180000)) { throw 'Standard-user qualification timed out' }
+          if (!$job.WaitForExit(300000)) { throw 'Standard-user qualification timed out' }
           Get-Content test.out, test.err
           exit $job.ExitCode
       - name: Open the desktop window
