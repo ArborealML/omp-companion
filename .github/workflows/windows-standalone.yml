@@ -24,10 +24,11 @@ jobs:
           $release = gh api repos/$env:GITHUB_REPOSITORY/releases/502090978 | ConvertFrom-Json
           if (!$release.draft) { throw 'Expected an unpublished test bundle' }
           $inputs = @{
-            'Arbalest-standalone-62-bundled.zip' = '4b4a65d2d5935bdc1aec1fb66d928f1ca9c3faf8ed92f7219457342de611746f'
-            'host-62.exe' = '2143cd007956c2b036db0ae54b55315995681482070341e98f3580de81866fc1'
-            'setup-62-replay.ts' = '47224f7fe5da156e47d5c2d711d2f9cbdaa6783eb5af674748c5929b401855f7'
-            'desktop-62.exe' = '0bd2458f5fd9ef0dffe11b7f11bc5215a829634a8436adb6e37910f4e6eeb8aa'
+            'Arbalest-standalone-63.zip' = '16bb7519f48f87fefeef3074e3a8297081b41fd65f8cf96b891150c343407863'
+            'Arbalest-remote-63.zip' = '5d17ce072188a1a76ee4da093b9331fb63771f598530aad8681bd8af9cf57b9f'
+            'host-63.exe' = 'c0217efe0e605ad25c45380fca5d6c2daba54877ff60b906e1ba5e4643c3b630'
+            'setup-63.ts' = '47224f7fe5da156e47d5c2d711d2f9cbdaa6783eb5af674748c5929b401855f7'
+            'desktop-63.exe' = 'b67840b199e06f674df2cb246b2d4088b1e345d895c671d41cc773f3472465c7'
           }
           foreach ($name in $inputs.Keys) {
             $asset = $release.assets | Where-Object name -eq $name
@@ -38,10 +39,11 @@ jobs:
         id: prepare
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          Expand-Archive Arbalest-standalone-62-bundled.zip -DestinationPath .
-          Rename-Item host-62.exe windows_host.exe
-          Rename-Item setup-62-replay.ts setup.ts
-          Rename-Item desktop-62.exe desktop-check.exe
+          Expand-Archive Arbalest-standalone-63.zip -DestinationPath .
+          Expand-Archive Arbalest-remote-63.zip -DestinationPath remote
+          Rename-Item host-63.exe windows_host.exe
+          Rename-Item setup-63.ts setup.ts
+          Rename-Item desktop-63.exe desktop-check.exe
           Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile bun.zip
           if ((Get-FileHash bun.zip).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Mismatched test runtime' }
           Expand-Archive bun.zip -DestinationPath .
@@ -68,7 +70,7 @@ jobs:
           .\windows_host.exe --test-threads=1
           $native = $LASTEXITCODE
           # Install as the test user, not the runner's administrator.
-          Expand-Archive Arbalest-standalone-62-bundled.zip -DestinationPath $root
+          Expand-Archive Arbalest-standalone-63.zip -DestinationPath $root
           $app = "$root\OMP-Companion"
           & "$app\omp.exe" --smoke-test
           $cli = $LASTEXITCODE
@@ -87,20 +89,22 @@ jobs:
           if (!$job.WaitForExit(300000)) { throw 'Standard-user qualification timed out' }
           Get-Content test.out, test.err
           exit $job.ExitCode
-      - name: Open the desktop window
+      - name: Open both packaged desktop windows
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
-          $app = Start-Process .\OMP-Companion\OMPCompanion.exe -NoNewWindow -RedirectStandardError desktop.err -PassThru
-          try {
-            $deadline = [DateTime]::UtcNow.AddSeconds(30)
-            do {
-              Start-Sleep -Milliseconds 250
-              $app.Refresh()
-              if ($app.HasExited) { throw "Desktop exited: $($app.ExitCode)" }
-              if ([DateTime]::UtcNow -gt $deadline) { throw 'No responsive Arbalest window' }
-            } until ($app.MainWindowTitle -match 'Arbalest' -and $app.Responding)
-            Write-Output 'PASS: responsive Arbalest window'
-          } finally {
-            if (!$app.HasExited) { $app.Kill() }
-            Get-Content desktop.err
+          foreach ($dir in '.', '.\remote') {
+            $app = Start-Process "$dir\OMP-Companion\OMPCompanion.exe" -NoNewWindow -RedirectStandardError "$dir\desktop.err" -PassThru
+            try {
+              $deadline = [DateTime]::UtcNow.AddSeconds(30)
+              do {
+                Start-Sleep -Milliseconds 250
+                $app.Refresh()
+                if ($app.HasExited) { throw "Desktop exited: $($app.ExitCode)" }
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'No responsive Arbalest window' }
+              } until ($app.MainWindowTitle -match 'Arbalest' -and $app.Responding)
+              Write-Output "PASS: responsive Arbalest window in $dir"
+            } finally {
+              if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+              Get-Content "$dir\desktop.err"
+            }
           }
