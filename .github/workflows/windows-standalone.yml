@@ -1,0 +1,71 @@
+name: Windows standalone qualification
+on:
+  push:
+    branches: [ci/windows-standalone-test]
+    paths: [.github/workflows/windows-standalone.yml]
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    # The release API restricts drafts to writers. Only the download step
+    # receives the job token. Do not check out code or publish artifacts.
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch pinned inputs from the unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $release = gh api repos/$env:GITHUB_REPOSITORY/releases/502090978 | ConvertFrom-Json
+          if (!$release.draft) { throw 'Expected an unpublished test bundle' }
+          $inputs = @{
+            'Arbalest-Windows-x64-host-qualification.zip' = '5623c7ee1a207619628f9f9b06795c654e9ff7b8f8879748facbc86853f15dd5'
+            'windows_host.exe' = 'df7397efe40bc61f9028ed03bc99848b79318d4db174f87e63b4b71da7757450'
+            'setup.ts' = '71e4b53377f8c76ff5d21365c6545a764dee06e97680b95415b735138eab3159'
+          }
+          foreach ($name in $inputs.Keys) {
+            $asset = $release.assets | Where-Object name -eq $name
+            gh api "repos/$env:GITHUB_REPOSITORY/releases/assets/$($asset.id)" -H 'Accept: application/octet-stream' > $name
+            if ((Get-FileHash $name).Hash -ne $inputs[$name]) { throw "Mismatched input: $name" }
+          }
+      - name: Prepare clean profile and packaged executables
+        id: prepare
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Expand-Archive Arbalest-Windows-x64-host-qualification.zip -DestinationPath .
+          Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile bun.zip
+          if ((Get-FileHash bun.zip).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Mismatched test runtime' }
+          Expand-Archive bun.zip -DestinationPath .
+          $root = (New-Item -Type Directory -Path "$env:RUNNER_TEMP\Arbalest Test").FullName
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+          icacls $root /inheritance:r /grant:r "${user}:(OI)(CI)F"
+          foreach ($name in 'TEMP','TMP','USERPROFILE','HOME','APPDATA','LOCALAPPDATA') { "$name=$root" >> $env:GITHUB_ENV }
+      - name: Check the bundled CLI
+        run: .\OMP-Companion\omp.exe --smoke-test
+      - name: Test native storage, exclusive ownership and local administration
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: .\windows_host.exe --test-threads=1
+      - name: Open the desktop window
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          $app = Start-Process .\OMP-Companion\OMPCompanion.exe -PassThru
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            do {
+              Start-Sleep -Milliseconds 250
+              $app.Refresh()
+              if ($app.HasExited) { throw "Desktop exited: $($app.ExitCode)" }
+              if ([DateTime]::UtcNow -gt $deadline) { throw 'No responsive Arbalest window' }
+            } until ($app.MainWindowTitle -match 'Arbalest' -and $app.Responding)
+            Write-Output 'PASS: responsive Arbalest window'
+          } finally {
+            if (!$app.HasExited) { $app.Kill() }
+          }
+      - name: Test provider setup, workspace approval, chat and recovery on loopback
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: .\bun-windows-x64\bun.exe --no-env-file setup.ts --hub .\OMP-Companion\omp-hub.exe --omp .\OMP-Companion\omp.exe
