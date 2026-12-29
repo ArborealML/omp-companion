@@ -28,6 +28,7 @@ jobs:
             'host-pipe1.exe' = '1331d5585162279f469d728446f24ece58f6c77771e300b9e37b4396d3794a4e'
             'hub-probe2.exe' = '0046229755cad0060866aff44db47d77e82f1312ede89ab599acdff061671d23'
             'setup-probe2.ts' = 'e277c67c67437ce3f9ec7795abb18b038fda3d5cbfadece75fc74847acd1d572'
+            'startup.exe' = '040d147aa9eb3816bbfd730f615dfeb97b305e0390c7062d72116628358c1758'
           }
           foreach ($name in $inputs.Keys) {
             $asset = $release.assets | Where-Object name -eq $name
@@ -71,6 +72,7 @@ jobs:
           $cli = $LASTEXITCODE
           .\bun-windows-x64\bun.exe --no-env-file setup.ts --hub .\OMP-Companion\omp-hub.exe --omp .\OMP-Companion\omp.exe
           $setup = $LASTEXITCODE
+          .\startup.exe
           Write-Host "Exit codes: native=$native CLI=$cli setup=$setup"
           if ($native -or $cli -or $setup) { exit 1 }
           '@ | Set-Content .\test.ps1
