@@ -24,7 +24,7 @@ jobs:
           $release = gh api repos/$env:GITHUB_REPOSITORY/releases/502090978 | ConvertFrom-Json
           if (!$release.draft) { throw 'Expected an unpublished test bundle' }
           $inputs = @{
-            'Arbalest-standalone-62.zip' = '528694e3ded9c8609070ecf5af93ecc7ed4adb7830b20999ec4c0da81e69e1ee'
+            'Arbalest-standalone-62-bundled.zip' = '4b4a65d2d5935bdc1aec1fb66d928f1ca9c3faf8ed92f7219457342de611746f'
             'host-62.exe' = '2143cd007956c2b036db0ae54b55315995681482070341e98f3580de81866fc1'
             'setup-62.ts' = 'de8f551f257e3230a95caf94e0e521e010042af9d30f018b7fec3e179c7685e6'
             'desktop-62.exe' = '0bd2458f5fd9ef0dffe11b7f11bc5215a829634a8436adb6e37910f4e6eeb8aa'
@@ -38,7 +38,7 @@ jobs:
         id: prepare
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          Expand-Archive Arbalest-standalone-62.zip -DestinationPath .
+          Expand-Archive Arbalest-standalone-62-bundled.zip -DestinationPath .
           Rename-Item host-62.exe windows_host.exe
           Rename-Item setup-62.ts setup.ts
           Rename-Item desktop-62.exe desktop-check.exe
@@ -68,7 +68,7 @@ jobs:
           .\windows_host.exe --test-threads=1
           $native = $LASTEXITCODE
           # Install as the test user, not the runner's administrator.
-          Expand-Archive Arbalest-standalone-62.zip -DestinationPath $root
+          Expand-Archive Arbalest-standalone-62-bundled.zip -DestinationPath $root
           $app = "$root\OMP-Companion"
           & "$app\omp.exe" --smoke-test
           $cli = $LASTEXITCODE
