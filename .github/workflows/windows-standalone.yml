@@ -53,11 +53,14 @@ jobs:
           @'
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $root = (New-Item -Type Directory -Path "$env:USERPROFILE\Arbalest Test").FullName
+          # Start-Process inherits runneradmin's environment even with -LoadUserProfile.
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $profileDir = Get-ItemPropertyValue "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" ProfileImagePath
+          $root = (New-Item -Type Directory -Path "$profileDir\Arbalest Test").FullName
           $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
           icacls $root /inheritance:r /grant:r "${user}:(OI)(CI)F"
           if ($LASTEXITCODE -or (Get-Acl $root).Owner -ne $user) { throw 'Expected user-owned private storage' }
-          foreach ($name in 'TEMP','TMP','HOME','APPDATA','LOCALAPPDATA') { Set-Item "Env:$name" $root }
+          foreach ($name in 'TEMP','TMP','USERPROFILE','HOME','APPDATA','LOCALAPPDATA') { Set-Item "Env:$name" $root }
           .\windows_host.exe --test-threads=1
           $native = $LASTEXITCODE
           .\OMP-Companion\omp.exe --smoke-test
