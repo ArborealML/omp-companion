@@ -26,7 +26,7 @@ jobs:
           $inputs = @{
             'Arbalest-standalone-58.zip' = '701fd2af8fa1e51134fa566ec3669b41b350d068d5ea55959cbb23383bcd92b9'
             'host-pipe1.exe' = '1331d5585162279f469d728446f24ece58f6c77771e300b9e37b4396d3794a4e'
-            'setup-win58.ts' = '6cf5b97eb3dbf64846bcb7d4293b375f64a87cc9114f47ff1208becf6be0eec4'
+            'setup-teardown.ts' = '9bd9282605bea38618242a592265df361d9e684d37eecffb4d0320a0952eff6a'
             'desktop-check.exe' = 'dce50a8b4bf751da6a21b7a44f902c242107a63503bc52603f43e7f78d2809c1'
           }
           foreach ($name in $inputs.Keys) {
@@ -40,7 +40,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           Expand-Archive Arbalest-standalone-58.zip -DestinationPath .
           Rename-Item host-pipe1.exe windows_host.exe
-          Rename-Item setup-win58.ts setup.ts
+          Rename-Item setup-teardown.ts setup.ts
           Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile bun.zip
           if ((Get-FileHash bun.zip).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Mismatched test runtime' }
           Expand-Archive bun.zip -DestinationPath .
@@ -73,6 +73,7 @@ jobs:
           $cli = $LASTEXITCODE
           .\bun-windows-x64\bun.exe --no-env-file setup.ts --hub "$app\omp-hub.exe" --omp "$app\omp.exe"
           $setup = $LASTEXITCODE
+          if (Get-ChildItem -LiteralPath $root -Directory -Filter 'omp-setup-*') { throw 'The test left a setup profile behind' }
           Copy-Item .\desktop-check.exe $app
           & "$app\desktop-check.exe"
           $desktop = $LASTEXITCODE
