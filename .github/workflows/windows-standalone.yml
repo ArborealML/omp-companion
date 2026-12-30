@@ -80,8 +80,17 @@ jobs:
           $handoffs = $LASTEXITCODE
           if (Get-ChildItem -LiteralPath $root -Directory -Filter 'omp-setup-*') { throw 'The test left a setup profile behind' }
           Copy-Item .\desktop-check.exe $app
+          $env:LOCALAPPDATA = "$profileDir\AppData\Local"
+          $env:USERPROFILE = $env:HOME = $profileDir
+          $probe = (New-Item -ItemType Directory "$env:LOCALAPPDATA\ArbalestProbe").FullName
+          icacls $probe
           & "$app\desktop-check.exe"
           $desktop = $LASTEXITCODE
+          Get-ChildItem "$env:LOCALAPPDATA\arbalest" -Directory | ForEach-Object { icacls $_.FullName }
+          $env:LOCALAPPDATA = $root
+          $env:USERPROFILE = $env:HOME = $root
+          & "$app\desktop-check.exe"
+          if ($LASTEXITCODE) { throw 'Private profile startup failed' }
           Write-Host "Exit codes: native=$native CLI=$cli setup=$setup handoffs=$handoffs desktop=$desktop"
           if ($native -or $cli -or $setup -or $handoffs -or $desktop) { exit 1 }
           '@ | Set-Content .\test.ps1
