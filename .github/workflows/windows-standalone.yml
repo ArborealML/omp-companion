@@ -24,11 +24,11 @@ jobs:
           $release = gh api repos/$env:GITHUB_REPOSITORY/releases/502090978 | ConvertFrom-Json
           if (!$release.draft) { throw 'Expected an unpublished test bundle' }
           $inputs = @{
-            'Arbalest-standalone-67.zip' = 'fa5db93eddcd6ce738b538aebbb857f9b34c17bb2e1c0f25e9d1f7d8230218d6'
+            'Arbalest-standalone-67p1.zip' = '2d24579b52971b6091dc2a5f22ace3ab766beba71965f36a15088b1603b79431'
             'Arbalest-remote-67.zip' = '76cad054c02e08848e986f9aaa5521cda85fa3c385faf5cd7c3220e067e2124f'
             'host-66p1.exe' = 'e916c8596d6c7b801cef85e41d2ffa3076a77e1c2e3789092703ef3f37b7de40'
             'setup-66.ts' = '47224f7fe5da156e47d5c2d711d2f9cbdaa6783eb5af674748c5929b401855f7'
-            'desktop-66p3.exe' = '7a4e9f25d620f3eacdd6044bee244ad1f05860c79e8512300a233458d4bc1b84'
+            'desktop-67p1.exe' = '5d8bae7122718493e01495487d19a4d039e4560f7ab0a8543f1d868a5e35f231'
           }
           foreach ($name in $inputs.Keys) {
             $asset = $release.assets | Where-Object name -eq $name
@@ -39,11 +39,11 @@ jobs:
         id: prepare
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          Expand-Archive Arbalest-standalone-67.zip -DestinationPath .
+          Expand-Archive Arbalest-standalone-67p1.zip -DestinationPath .
           Expand-Archive Arbalest-remote-67.zip -DestinationPath remote
           Rename-Item host-66p1.exe windows_host.exe
           Rename-Item setup-66.ts setup.ts
-          Rename-Item desktop-66p3.exe desktop-check.exe
+          Rename-Item desktop-67p1.exe desktop-check.exe
           Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile bun.zip
           if ((Get-FileHash bun.zip).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Mismatched test runtime' }
           Expand-Archive bun.zip -DestinationPath .
@@ -71,7 +71,7 @@ jobs:
           .\windows_host.exe --test-threads=1
           $native = $LASTEXITCODE
           # Install as the test user, not the runner's administrator.
-          Expand-Archive Arbalest-standalone-67.zip -DestinationPath $root
+          Expand-Archive Arbalest-standalone-67p1.zip -DestinationPath $root
           $app = "$root\OMP-Companion"
           & "$app\omp.exe" --smoke-test
           $cli = $LASTEXITCODE
@@ -88,7 +88,7 @@ jobs:
           $company = 'C:\InsertCompanyNameHere\arbalest\Arbalest-Windows-x64-preview'
           $downloads = "$profileDir\Downloads\Arbalest-Windows-x64-preview"
           foreach ($destination in $company, $downloads) {
-            Expand-Archive Arbalest-standalone-67.zip -DestinationPath $destination
+            Expand-Archive Arbalest-standalone-67p1.zip -DestinationPath $destination
             $candidate = "$destination\OMP-Companion"
             Copy-Item .\desktop-check.exe $candidate
             $env:LOCALAPPDATA = (New-Item -Type Directory "$root\location-$([IO.Path]::GetRandomFileName())").FullName
@@ -128,6 +128,35 @@ jobs:
           }
           icacls $app /remove:g '*S-1-5-32-545'
           if ($LASTEXITCODE) { throw 'Cannot restore grants' }
+          # Exercise the normal CLI profile, not just the separate local settings directory.
+          foreach ($scenario in 'new-profile','retry-profile','existing-profile','shared-profile') {
+            $testHome = (New-Item -ItemType Directory "$root\$scenario").FullName
+            $env:USERPROFILE = $env:HOME = $env:LOCALAPPDATA = $testHome
+            $parent = (New-Item -ItemType Directory "$testHome\.omp").FullName
+            $profilePath = "$parent\agent"
+            $grant = if ($scenario -eq 'shared-profile') { 'M' } else { 'RX' }
+            icacls $parent /grant "*S-1-5-32-545:(OI)(CI)$grant"
+            if ($LASTEXITCODE) { throw 'Could not set up profile inheritance' }
+            if ($scenario -ne 'new-profile') {
+              New-Item -Type Directory $profilePath | Out-Null
+              if (!(Get-Acl $profilePath).Access.Where({ $_.IsInherited -and $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' })) { throw 'Missing inherited grant' }
+            }
+            if ($scenario -in 'existing-profile','shared-profile') {
+              if ($scenario -eq 'existing-profile') { Set-Content "$profilePath\keep.txt" 'untouched' }
+              $before = (Get-Acl $profilePath).Sddl
+              $result = & "$app\desktop-check.exe" 2>&1
+              if (!$LASTEXITCODE -or "$result" -notmatch 'prepare a private folder' -or "$result" -notmatch '\\.omp.+agent') { throw "Wrong profile error: $result" }
+              if ((Get-Acl $profilePath).Sddl -ne $before -or (Test-Path "$profilePath\companion")) { throw 'Changed an existing or writable profile' }
+              if ($scenario -eq 'existing-profile' -and (Get-Content "$profilePath\keep.txt") -ne 'untouched') { throw 'Changed profile data' }
+            } else {
+              & "$app\desktop-check.exe"
+              if ($LASTEXITCODE) { throw "Profile setup failed: $scenario" }
+              foreach ($item in $profilePath, "$profilePath\companion\workspaces.json", "$profilePath\companion\sessions\.arbalest-local") {
+                if ((Get-Acl $item -ErrorAction Stop).Access.Where({ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-545' })) { throw "Shared private data: $item" }
+              }
+            }
+            Write-Host "PASS: $scenario"
+          }
           foreach ($scenario in 'inherited','capitalized') {
             $testHome = (New-Item -ItemType Directory "$root\$scenario").FullName
             $env:USERPROFILE = $env:HOME = $env:LOCALAPPDATA = $testHome
