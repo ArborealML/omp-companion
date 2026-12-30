@@ -87,6 +87,20 @@ jobs:
           & "$app\desktop-check.exe"
           $desktop = $LASTEXITCODE
           Get-ChildItem "$env:LOCALAPPDATA\arbalest" -Directory | ForEach-Object { icacls $_.FullName }
+          foreach ($scenario in 'inherited','capitalized') {
+            $testHome = (New-Item -ItemType Directory "$root\$scenario").FullName
+            $env:USERPROFILE = $env:HOME = $env:LOCALAPPDATA = $testHome
+            if ($scenario -eq 'inherited') {
+              $parent = (New-Item -ItemType Directory "$testHome\arbalest").FullName
+              icacls $parent /grant '*S-1-15-2-1:(OI)(CI)RX'
+              if ($LASTEXITCODE) { throw 'Could not set up inherited permissions' }
+            } else {
+              New-Item -ItemType Directory "$testHome\Arbalest" | Out-Null
+            }
+            & "$app\desktop-check.exe"
+            Write-Host "Probe $scenario exit $LASTEXITCODE"
+            Get-ChildItem "$testHome\arbalest" -Directory | ForEach-Object { icacls $_.FullName }
+          }
           $env:LOCALAPPDATA = $root
           $env:USERPROFILE = $env:HOME = $root
           & "$app\desktop-check.exe"
