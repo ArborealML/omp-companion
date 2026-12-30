@@ -70,7 +70,7 @@ jobs:
           .\windows_host.exe --test-threads=1
           $native = $LASTEXITCODE
           # Install as the test user, not the runner's administrator.
-          Expand-Archive Arbalest-standalone-66.zip -DestinationPath $root
+          Expand-Archive Arbalest-standalone-66p1.zip -DestinationPath $root
           $app = "$root\OMP-Companion"
           & "$app\omp.exe" --smoke-test
           $cli = $LASTEXITCODE
