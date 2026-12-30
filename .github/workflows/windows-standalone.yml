@@ -56,6 +56,7 @@ jobs:
           Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
           icacls . /grant "${name}:(OI)(CI)RX"
           $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $pw)
+          New-Item -Type Directory C:\InsertCompanyNameHere | Out-Null
           @'
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
@@ -84,6 +85,27 @@ jobs:
           $env:USERPROFILE = $env:HOME = $profileDir
           & "$app\desktop-check.exe"
           $desktop = $LASTEXITCODE
+          $company = 'C:\InsertCompanyNameHere\arbalest\Arbalest-Windows-x64-preview'
+          $downloads = "$profileDir\Downloads\Arbalest-Windows-x64-preview"
+          foreach ($destination in $company, $downloads) {
+            Expand-Archive Arbalest-standalone-66p1.zip -DestinationPath $destination
+            $candidate = "$destination\OMP-Companion"
+            Copy-Item .\desktop-check.exe $candidate
+            icacls "$candidate\omp-hub.exe"
+            Write-Host "Location=$destination owner=$((Get-Acl "$candidate\omp-hub.exe").Owner) attributes=$((Get-Item "$candidate\omp-hub.exe").Attributes)"
+            & "$candidate\desktop-check.exe"
+            Write-Host "Location exit: $LASTEXITCODE"
+          }
+          foreach ($grant in 'RX','M') {
+            icacls $app /grant "*S-1-5-32-545:(OI)(CI)$grant"
+            if ($LASTEXITCODE) { throw 'Cannot change runtime grants' }
+            icacls "$app\omp-hub.exe"
+            Write-Host "Grant=$grant attributes=$((Get-Item "$app\omp-hub.exe").Attributes)"
+            & "$app\desktop-check.exe"
+            Write-Host "Grant exit: $LASTEXITCODE"
+          }
+          icacls $app /remove:g '*S-1-5-32-545'
+          if ($LASTEXITCODE) { throw 'Cannot restore grants' }
           foreach ($scenario in 'inherited','capitalized') {
             $testHome = (New-Item -ItemType Directory "$root\$scenario").FullName
             $env:USERPROFILE = $env:HOME = $env:LOCALAPPDATA = $testHome
