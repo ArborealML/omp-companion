@@ -24,11 +24,11 @@ jobs:
           $release = gh api repos/$env:GITHUB_REPOSITORY/releases/502090978 | ConvertFrom-Json
           if (!$release.draft) { throw 'Expected an unpublished test bundle' }
           $inputs = @{
-            'Arbalest-standalone-75b.zip' = '748c87e054ee12f814ba1aa5812fa07d9706446c150c79e64d5ae72820e54a76'
-            'Arbalest-remote-75b.zip' = '800a1df445fdaa025f2834aaa3037655271eff2f130ac21bc9fbde19756362d4'
+            'Arbalest-standalone-76.zip' = 'af801afe259d3193134c115693750ab89e8bbc5d315806c77af88b45727f7416'
+            'Arbalest-remote-76.zip' = '5979acc0006d02967623e96833717c7e0603bd298b84bbbbfee8d0b6fa3d5d3d'
             'host-66p1.exe' = 'e916c8596d6c7b801cef85e41d2ffa3076a77e1c2e3789092703ef3f37b7de40'
-            'setup-75b.ts' = '812596c3e7d919443a2d0f16dadfbca6fe2257b15f10866e5dfeaac9cccd5262'
-            'desktop-75b.exe' = '66aefa971701ce30e5042052d870425eee8b2aa8c1b110b161021a974d6b514c'
+            'setup-76.ts' = '812596c3e7d919443a2d0f16dadfbca6fe2257b15f10866e5dfeaac9cccd5262'
+            'desktop-76.exe' = '607cae6881bbe5a24edd2a469f17740130245a6a54c05f0afcaf9ea8b574e7c0'
           }
           foreach ($name in $inputs.Keys) {
             $asset = $release.assets | Where-Object name -eq $name
@@ -39,11 +39,11 @@ jobs:
         id: prepare
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          Expand-Archive Arbalest-standalone-75b.zip -DestinationPath .
-          Expand-Archive Arbalest-remote-75b.zip -DestinationPath remote
+          Expand-Archive Arbalest-standalone-76.zip -DestinationPath .
+          Expand-Archive Arbalest-remote-76.zip -DestinationPath remote
           Rename-Item host-66p1.exe windows_host.exe
-          Rename-Item setup-75b.ts setup.ts
-          Rename-Item desktop-75b.exe desktop-check.exe
+          Rename-Item setup-76.ts setup.ts
+          Rename-Item desktop-76.exe desktop-check.exe
           Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile bun.zip
           if ((Get-FileHash bun.zip).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Mismatched test runtime' }
           Expand-Archive bun.zip -DestinationPath .
@@ -71,7 +71,7 @@ jobs:
           .\windows_host.exe --test-threads=1
           $native = $LASTEXITCODE
           # Install as the test user, not the runner's administrator.
-          Expand-Archive Arbalest-standalone-75b.zip -DestinationPath $root
+          Expand-Archive Arbalest-standalone-76.zip -DestinationPath $root
           $app = "$root\OMP-Companion"
           & "$app\omp.exe" --smoke-test
           $cli = $LASTEXITCODE
@@ -88,7 +88,7 @@ jobs:
           $company = 'C:\InsertCompanyNameHere\arbalest\Arbalest-Windows-x64-preview'
           $downloads = "$profileDir\Downloads\Arbalest-Windows-x64-preview"
           foreach ($destination in $company, $downloads) {
-            Expand-Archive Arbalest-standalone-75b.zip -DestinationPath $destination
+            Expand-Archive Arbalest-standalone-76.zip -DestinationPath $destination
             $candidate = "$destination\OMP-Companion"
             Copy-Item .\desktop-check.exe $candidate
             $env:LOCALAPPDATA = (New-Item -Type Directory "$root\location-$([IO.Path]::GetRandomFileName())").FullName
