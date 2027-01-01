@@ -5593,6 +5593,8 @@ printf '{"revision":"current","entries":[]}\n'
                                 auth.clone(),
                                 devices.clone(),
                                 identity.clone(),
+                                #[cfg(target_os = "linux")]
+                                None,
                             ));
                         }
                     }

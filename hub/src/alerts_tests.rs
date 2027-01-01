@@ -35,6 +35,8 @@ async fn task_alerts_do_not_reach_shared_credentials_or_old_paired_clients() {
                         auth.clone(),
                         devices.clone(),
                         identity.clone(),
+                        #[cfg(target_os = "linux")]
+                        None,
                     ));
                 }
             }

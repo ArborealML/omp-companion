@@ -3,6 +3,8 @@
 //! owner's proxy, all the way to the hub.
 mod air;
 mod alerts;
+#[cfg(target_os = "linux")]
+mod collaboration;
 mod devices;
 #[cfg(windows)]
 mod elevation;
@@ -184,6 +186,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 enum Upgrade {
     Tunnel,
     Enrollment,
+    #[cfg(target_os = "linux")]
+    Member(String),
     #[cfg(windows)]
     Terminal(String),
     Personal {
@@ -198,6 +202,7 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     auth: &Credentials,
     devices: &RefCell<devices::Devices>,
     verified: bool,
+    #[cfg(target_os = "linux")] member: Option<&collaboration::Service>,
 ) -> Option<(WebSocketStream<S>, Upgrade)> {
     fn refuse(status: StatusCode) -> ErrorResponse {
         let mut response = ErrorResponse::new(None);
@@ -237,6 +242,25 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
             });
             return Ok(response);
         }
+        #[cfg(target_os = "linux")]
+        if verified && path == omp_core::collaboration::PATH {
+            let headers = req.headers();
+            let mut values = headers.get_all(header::AUTHORIZATION).iter();
+            let token = match values.next() {
+                None => "",
+                Some(value) => value.to_str().ok().and_then(|v| v.strip_prefix("Bearer "))
+                    .filter(|token| !token.is_empty()).ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?,
+            };
+            if values.next().is_some() || req.uri().query().is_some()
+                || headers.contains_key(header::ORIGIN) || headers.contains_key(header::COOKIE)
+                || headers.contains_key(header::PROXY_AUTHORIZATION)
+                || !member.is_some_and(|service| service.admitted(token))
+            {
+                return Err(refuse(StatusCode::UNAUTHORIZED));
+            }
+            upgrade = Some(Upgrade::Member(token.into()));
+            return Ok(response);
+        }
         // The Windows CLI can leave a detached bridge running after the hub.
         // That bridge proves it still has the bridge key before seeing any data.
         #[cfg(windows)]
@@ -270,7 +294,16 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     .await
     .ok()?
     .ok()?;
-    Some((ws, upgrade.expect("accepted WebSocket route")))
+    let route = upgrade.expect("accepted WebSocket route");
+    #[cfg(target_os = "linux")]
+    let ws = if matches!(route, Upgrade::Member(_)) {
+        // Server handshakes reject trailing bytes. No frame has been read yet.
+        let cap = omp_core::collaboration::MAX_BYTES;
+        let config = WebSocketConfig::default().max_message_size(Some(cap)).max_frame_size(Some(cap));
+        WebSocketStream::from_raw_socket(ws.into_inner(),
+            tokio_tungstenite::tungstenite::protocol::Role::Server, Some(config)).await
+    } else { ws };
+    Some((ws, route))
 }
 
 #[cfg(any(windows, test))]
@@ -328,8 +361,11 @@ async fn serve(
     auth: Rc<Credentials>,
     devices: Rc<RefCell<devices::Devices>>,
     identity: Rc<verified::Identity>,
+    #[cfg(target_os = "linux")] member: Option<collaboration::Service>,
 ) {
-    let Some((ws, upgrade)) = accept(socket, &auth, &devices, false).await else {
+    #[cfg(target_os = "linux")]
+    let (socket, gate) = collaboration::channel::wrap(socket);
+    let Some((ws, upgrade)) = accept(socket, &auth, &devices, false, #[cfg(target_os = "linux")] None).await else {
         return;
     };
     match upgrade {
@@ -341,11 +377,16 @@ async fn serve(
             .await else {
                 return;
             };
-            let Some((inner, inner_upgrade)) = accept(tls, &auth, &devices, true).await else {
+            let Some((inner, inner_upgrade)) = accept(tls, &auth, &devices, true,
+                #[cfg(target_os = "linux")] member.as_ref()).await else {
                 return;
             };
             match inner_upgrade {
                 Upgrade::Enrollment => enrollment::serve(inner, devices, identity.pin.clone()).await,
+                #[cfg(target_os = "linux")]
+                Upgrade::Member(token) => {
+                    if let Some(service) = member { service.serve(inner, gate, token).await; }
+                }
                 Upgrade::Personal { admission, quiet, task_alerts } => {
                     serve_personal(inner, hub, admission, quiet, task_alerts).await;
                 }
@@ -366,6 +407,8 @@ async fn serve(
                 serve_personal(ws, hub, admission, false, false).await;
             }
         }
+        #[cfg(target_os = "linux")]
+        Upgrade::Member(_) => unreachable!("member access requires proof of the hub identity"),
         Upgrade::Enrollment => unreachable!("enrollment requires proof of the hub identity"),
     }
 }
@@ -635,6 +678,12 @@ async fn main() -> io::Result<()> {
         )?)
     };
     registry.borrow_mut().set_enrollment_pin(&identity.pin)?;
+    {
+        let devices = registry.borrow();
+        devices.authority().check_paired_only(devices.enrollment_root(), paired_only)?;
+    }
+    #[cfg(target_os = "linux")]
+    let member = collaboration::Service::open(&registry, &identity.pin, &root, paired_only)?;
     let additional = match lifecycle::additional_sessions(&root) {
         Ok(additional) => additional,
         Err(error) => {
@@ -660,6 +709,8 @@ async fn main() -> io::Result<()> {
     LocalSet::new()
         .run_until(async move {
             let hub = Hub::new(root, additional);
+            #[cfg(target_os = "linux")]
+            if let Some(service) = &member { service.wake(); }
             if let Some(index) = env::var_os("OMP_COMPANION_IMAGE_ARCHIVE")
                 && let Err(error) = hub.borrow_mut().load_image_archive(&PathBuf::from(index))
             {
@@ -683,7 +734,8 @@ async fn main() -> io::Result<()> {
                 result = async {
                     loop {
                         let (socket, _) = listener.accept().await?;
-                        tokio::task::spawn_local(serve(socket, hub.clone(), auth.clone(), registry.clone(), identity.clone()));
+                        tokio::task::spawn_local(serve(socket, hub.clone(), auth.clone(), registry.clone(), identity.clone(),
+                            #[cfg(target_os = "linux")] member.clone()));
                     }
                 } => result,
             }
@@ -722,7 +774,7 @@ mod transport_tests {
         }
         let (incoming, outgoing) = tokio::io::duplex(8192);
         let (server, client) = tokio::join!(
-            accept(incoming, &auth, &devices, verified),
+            accept(incoming, &auth, &devices, verified, #[cfg(target_os = "linux")] None),
             client_async(request, outgoing),
         );
         let status = match client {

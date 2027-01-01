@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+# Linux hosting still requires explicit local activation and paired-only access.
+restricted-chat = []
+
 [dependencies]
 omp-core.workspace = true
 stencil-term = { path = "../target/tern/lib/term" }

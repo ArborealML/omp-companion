@@ -57,6 +57,99 @@ fn bootstrap(state: &mut State, temporary: bool) -> (Identity, String) {
     (identity, key)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn collaboration_requires_an_active_durable_owner_enrollment() {
+    let mut temporary = State::default();
+    let (temp_id, _) = bootstrap(&mut temporary, true);
+    assert!(temporary.shared_owner(&temp_id.enrollment).is_none());
+
+    let mut durable = State::default();
+    let (identity, token) = bootstrap(&mut durable, false);
+    let owner = durable.shared_owner(&identity.enrollment).unwrap();
+    assert_eq!((owner.person, owner.name, owner.label), (identity.person.as_str(), "Fixture owner", "Fixture phone"));
+    assert!(durable.shared_owner(&token).is_none());
+    assert!(matches!(call(&mut durable, Request::MakeTemporary { token }, NOW), Response::Done));
+    assert!(durable.shared_owner(&identity.enrollment).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_revoked_private_pairing_needs_no_review_even_if_its_record_remains() {
+    let mut state = State::default();
+    let (owner, _) = bootstrap(&mut state, false);
+    let (old_device, _) = bootstrap(&mut state, false);
+    let legacy = "old private pairing";
+    assert!(state.private_pairing_needs_review(&owner.person, legacy));
+    assert!(matches!(send(&mut state, Operation::Associate {
+        enrollment: old_device.enrollment.clone(), legacy: legacy.into(),
+    }, NOW), Response::Done));
+    assert!(!state.private_pairing_needs_review(&owner.person, legacy));
+    assert!(matches!(send(&mut state, Operation::RevokeLocal(old_device.enrollment), NOW), Response::Done));
+    assert!(state.projection().values().any(|link| link.repair && link.legacy.as_deref() == Some(legacy)));
+    assert!(!state.private_pairing_needs_review(&owner.person, legacy));
+    assert!(state.shared_owner(&owner.enrollment).is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelled_enrollment_worker_keeps_collaboration_fenced_until_revoked() {
+    use std::{fs, os::unix::fs::DirBuilderExt, sync::mpsc};
+    use tokio::sync::oneshot;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("personal");
+    let witness = temp.path().join("independent");
+    for path in [&root, &witness] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    let pin = "a".repeat(64);
+    let mut store = Store::create(&root, witness.clone(), &pin).unwrap();
+    let (attempt, proof, credential) = {
+        let mut apply = |operation| store.apply(operation, || {}).unwrap().response;
+        let (_, code, _) = offer(apply(Operation::OwnerOffer("Fixture owner".into())));
+        let Response::Joined { attempt, proof } = apply(Operation::Network(Request::Join {
+            code, purpose: Purpose::PersonalLink, label: "Fixture phone".into(), temporary: false,
+        })) else { panic!("join failed") };
+        assert!(matches!(apply(Operation::AdminApprove {
+            attempt: attempt.id.clone(), phrase: attempt.phrase.clone(),
+        }), Response::Done));
+        let credential = token(apply(Operation::Network(Request::Claim { attempt: attempt.id.clone(), proof: proof.clone() })));
+        (attempt, proof, credential)
+    };
+    let identity = active(store.apply(Operation::Network(activation(&attempt, &proof, &credential)), || {}).unwrap().response);
+    drop(store);
+    let authority = Authority::open_with(&root, Some(witness.clone()));
+    let Slot::Ready(store) = &authority.slot else { panic!("no protected enrollment store") };
+    let current = || authority.collaboration_current(&identity.enrollment, &pin, &identity.person);
+    assert!(current());
+
+    let (entered, waiting) = oneshot::channel();
+    let (resume, paused) = mpsc::channel();
+    let cutoff = authority.collaboration_cutoff.clone();
+    assert!(!current()); // No worker has touched the enrollment yet.
+    let task = tokio::spawn(apply_store(store.clone(), Operation::RevokeLocal(identity.enrollment.clone()), move || {
+        entered.send(()).unwrap();
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+    }, Some(cutoff)));
+    waiting.await.unwrap();
+    task.abort();
+    assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+    assert!(!current());
+
+    resume.send(()).unwrap();
+    // This lock waits behind the revocation transaction, not behind the
+    // cancelled caller. Its unpublished in-memory projection must not decide.
+    let store = store.clone();
+    let enrollment = identity.enrollment.clone();
+    let same_pin = pin.clone();
+    spawn_blocking(move || assert!(store.lock().unwrap().shared_owner(&enrollment, &same_pin).is_none())).await.unwrap();
+    assert!(!current());
+    drop(authority);
+    let reopened = Authority::open_with(&root, Some(witness));
+    assert!(!reopened.collaboration_current(&identity.enrollment, &pin, &identity.person));
+}
+
 fn create(state: &mut State, owner: &str) -> (String, String, i64) {
     offer(call(state, Request::CreateOffer { token: owner.into(), purpose: Purpose::PersonalLink }, NOW))
 }

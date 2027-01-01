@@ -1,4 +1,5 @@
 pub mod air;
+pub mod collaboration;
 pub mod drafts;
 pub mod editor;
 pub mod embeds;

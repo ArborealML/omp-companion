@@ -254,6 +254,11 @@ impl Devices {
 
     pub(super) fn has_legacy(&self, id: &str) -> bool { self.devices.contains_key(id) }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn private_pairing_ids(&self) -> impl Iterator<Item = &str> {
+        self.devices.keys().map(String::as_str)
+    }
+
     pub(super) fn revocation_fence(&self, id: &str) -> Option<RevocationFence> {
         let device = self.devices.get(id)?;
         Some(RevocationFence { id: id.into(), fenced: device.fenced.clone(),
@@ -1024,6 +1029,64 @@ mod tests {
         );
         assert_eq!(response.version, VERSION);
         response.response
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn initial_collaboration_requires_explicit_review_of_each_private_pairing() {
+        use omp_core::enrollment::{Purpose, Request};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("devices");
+        let independent = temp.path().join("authority");
+        for dir in [&path, &independent] {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let registry = Rc::new(RefCell::new(Devices::open_with_authority(
+            path.clone(), Authority::open_with(&path, Some(independent)),
+        ).unwrap()));
+        let pin = "1".repeat(64);
+        registry.borrow_mut().set_enrollment_pin(&pin).unwrap();
+        let Reply::LinkCode { code } = admin(&registry, Command::LinkOwner("Fixture owner".into())).await else {
+            panic!("missing owner code");
+        };
+        let Response::Joined { attempt, proof } = verified_enrollment(&registry, &pin, Request::Join {
+            code, purpose: Purpose::PersonalLink, label: "Fixture laptop".into(), temporary: false,
+        }).await else { panic!("no fixture attempt"); };
+        assert!(matches!(admin(&registry, Command::ApproveLink {
+            attempt: attempt.id.clone(), phrase: attempt.phrase,
+        }).await, Reply::LinkApproved));
+        let Response::Credential { token } = verified_enrollment(&registry, &pin, Request::Claim {
+            attempt: attempt.id.clone(), proof: proof.clone(),
+        }).await else { panic!("no fixture credential"); };
+        let Response::Active { identity } = verified_enrollment(&registry, &pin, Request::Activate {
+            attempt: attempt.id, proof, token,
+        }).await else { panic!("link not active"); };
+        let unreviewed = |initial: bool| {
+            let devices = registry.borrow();
+            let review = initial.then(|| devices.private_pairing_ids());
+            match devices.authority().collaboration_owner(&identity.enrollment, &pin, review).expect("owner unavailable") {
+                Ok(_) => Vec::new(),
+                Err(ids) => ids.into_iter().map(str::to_owned).collect(),
+            }
+        };
+
+        assert!(unreviewed(true).is_empty()); // A hub need not have a private pairing.
+        let (laptop, laptop_key) = pair_for_test(&registry, "Fixture laptop");
+        let (other, other_key) = pair_for_test(&registry, "Fixture other");
+        let mut expected = vec![laptop.clone(), other.clone()];
+        expected.sort_unstable();
+        assert_eq!(unreviewed(true), expected); // Matching the enrollment label is not approval.
+        assert!(unreviewed(false).is_empty()); // Resuming sharing does not re-run the initial review.
+        assert!(registry.borrow().authenticate(other_key.as_bytes()).is_some());
+
+        assert!(matches!(admin(&registry, Command::AssociateDevice {
+            enrollment: identity.enrollment.clone(), device: laptop,
+        }).await, Reply::Associated));
+        assert_eq!(unreviewed(true), [other.clone()]);
+        assert!(matches!(admin(&registry, Command::Revoke(other)).await, Reply::Revoked));
+        assert!(unreviewed(true).is_empty());
+        assert!(registry.borrow().authenticate(other_key.as_bytes()).is_none());
+        assert!(registry.borrow().authenticate_verified(laptop_key.as_bytes()).is_some());
     }
 
     #[derive(Clone, Copy)]

@@ -117,6 +117,13 @@ pub(super) struct Link {
     pub repair: bool,
 }
 
+#[cfg(target_os = "linux")]
+pub(super) struct SharedOwner<'a> {
+    pub person: &'a str,
+    pub name: &'a str,
+    pub label: &'a str,
+}
+
 impl Enrollment {
     fn usable(&self, now: i64) -> bool {
         self.active && !self.expired(now) && self.denied.is_none()
@@ -178,6 +185,25 @@ impl State {
             legacy: device.legacy.clone(), denied: device.denied.is_some(),
             repair: device.denied.is_some() && device.legacy.is_some() && !device.legacy_removed,
         })).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn shared_owner(&self, enrollment: &str) -> Option<SharedOwner<'_>> {
+        let owner = self.owner.as_ref()?;
+        let device = self.enrollments.get(enrollment)?;
+        if !device.active || device.expires_at.is_some() || device.denied.is_some() || device.person != owner.id {
+            return None;
+        }
+        Some(SharedOwner { person: &owner.id, name: &owner.name, label: &device.label })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn private_pairing_needs_review(&self, owner: &str, legacy: &str) -> bool {
+        !self.enrollments.values().any(|device| {
+            device.active && device.legacy.as_deref() == Some(legacy)
+                // An interrupted revocation may leave a record in devices.json.
+                && (device.denied.is_some() || (device.person == owner && device.expires_at.is_none()))
+        })
     }
 
     fn owner(&self) -> Result<&Person, Refusal> {

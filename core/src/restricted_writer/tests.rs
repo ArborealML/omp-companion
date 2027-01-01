@@ -127,6 +127,30 @@ fn rejects_other_bindings_stale_claims_and_authority_fields() {
 }
 
 #[test]
+fn fixed_choice_questions_refuse_ambiguous_choices() {
+    let (raw, scope, _) = example("question");
+    let mut frame: Frame<Command> = serde_json::from_str(raw).unwrap();
+    let choice = Id(Uuid::from_u128(21));
+    let set_choices = |frame: &mut Frame<Command>, choices: Vec<Id>| {
+        let Command::Question { choices: stored, .. } = &mut frame.op else {
+            unreachable!();
+        };
+        *stored = choices;
+    };
+    for bad in [
+        vec![],
+        vec![choice],
+        vec![choice, choice],
+        (0..=MAX_CHOICES as u128).map(|value| Id(Uuid::from_u128(value))).collect(),
+    ] {
+        set_choices(&mut frame, bad);
+        assert!(scope.encode(&frame.op).is_none());
+    }
+    set_choices(&mut frame, (0..MAX_CHOICES as u128).map(|value| Id(Uuid::from_u128(value))).collect());
+    assert!(scope.encode(&frame.op).is_some());
+}
+
+#[test]
 fn text_limits_count_utf8_bytes_not_escaped_characters() {
     let (raw, scope, target) = example("publish");
     for (text, allowed) in [

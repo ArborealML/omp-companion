@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_TEXT: usize = 8192;
+pub const MAX_CHOICES: usize = 8;
 const VERSION: u16 = 1;
 const CAPABILITY: &str = "restricted_text";
 
@@ -96,6 +97,13 @@ pub enum Command {
     Admitted {
         target: Target,
     },
+    Question {
+        target: Target,
+        call: Id,
+        question: Id,
+        version: NonZeroU32,
+        choices: Vec<Id>,
+    },
     Complete {
         target: Target,
         call: Id,
@@ -158,6 +166,10 @@ pub enum Reply {
         target: Target,
         call: Id,
     },
+    Waiting {
+        target: Target,
+        question: Id,
+    },
     Publish {
         target: Target,
         event: Id,
@@ -200,6 +212,12 @@ impl Scope {
             {
                 return None;
             }
+            Command::Question { choices, .. }
+                if !(2..=MAX_CHOICES).contains(&choices.len())
+                    || choices.iter().enumerate().any(|(i, id)| choices[..i].contains(id)) =>
+            {
+                return None;
+            }
             _ => (),
         }
         let bytes = serde_json::to_vec(&Frame {
@@ -225,6 +243,7 @@ impl Scope {
             Reply::Admit { target }
             | Reply::Consume { target, .. }
             | Reply::Request { target, .. }
+            | Reply::Waiting { target, .. }
             | Reply::Publish { target, .. }
             | Reply::Disposition { target, .. }
             | Reply::Refused { target, .. } => Some(target),

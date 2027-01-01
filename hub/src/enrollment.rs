@@ -25,6 +25,16 @@ pub(super) struct Authority {
     pin: Option<String>,
     links: Projection,
     paused: bool,
+    #[cfg(target_os = "linux")]
+    collaboration_cutoff: Arc<()>,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct CollaborationOwner {
+    pub(super) person: String,
+    pub(super) name: String,
+    pub(super) label: String,
+    pub(super) authority_root: PathBuf,
 }
 
 enum Slot {
@@ -52,7 +62,11 @@ impl Authority {
             }
             Open::Blocked => (Slot::Blocked, None, Projection::new()),
         };
-        Self { slot, pin, links, paused: false }
+        Self {
+            slot, pin, links, paused: false,
+            #[cfg(target_os = "linux")]
+            collaboration_cutoff: Arc::default(),
+        }
     }
 
     pub(super) fn has_state(&self) -> bool { matches!(self.slot, Slot::Ready(_) | Slot::Blocked) }
@@ -60,6 +74,65 @@ impl Authority {
     pub(super) fn blocked(&self) -> bool { matches!(self.slot, Slot::Blocked) }
 
     pub(super) fn pin(&self) -> Option<&str> { self.pin.as_deref() }
+
+    pub(super) fn check_paired_only(&self, root: &Path, paired_only: bool) -> io::Result<()> {
+        let local = store::local_cutoff(root)?;
+        if !paired_only {
+            let independent = match &self.slot {
+                Slot::Ready(store) => store.lock().map_err(|_| unavailable())?.paired_only(),
+                _ => false,
+            };
+            if local || independent {
+                return Err(io::Error::other("This hub requires --paired-only after shared chat activation."));
+            }
+        } else if local && let Slot::Ready(store) = &self.slot {
+            // Carry forward the local cutoff written by older hubs.
+            let mut store = store.lock().map_err(|_| unavailable())?;
+            if !store.paired_only() { store.require_paired_only()?; }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn record_paired_only(&self, root: &Path) -> io::Result<()> {
+        let Slot::Ready(store) = &self.slot else { return Err(unavailable()); };
+        // The independent decision survives loss or restoration of the local
+        // registry. Commit it before publishing the marker or opening sharing.
+        store.lock().map_err(|_| unavailable())?.require_paired_only()?;
+        store::record_local_cutoff(root)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_collaboration_owner<T>(&self, enrollment: &str, pin: &str,
+        project: impl FnOnce(model::SharedOwner<'_>, &Path, &Store) -> T,
+    ) -> Option<T> {
+        if Arc::strong_count(&self.collaboration_cutoff) != 1 || self.pin() != Some(pin) { return None; }
+        let Slot::Ready(store) = &self.slot else { return None; };
+        let store = store.try_lock().ok()?;
+        let (owner, root) = store.shared_owner(enrollment, pin)?;
+        Some(project(owner, root, &store))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn collaboration_owner<'a>(&self, enrollment: &str, pin: &str,
+        pairings: Option<impl Iterator<Item = &'a str>>,
+    ) -> Option<Result<CollaborationOwner, Vec<&'a str>>> {
+        self.with_collaboration_owner(enrollment, pin, |owner, root, store| {
+            if let Some(pairings) = pairings {
+                let unreviewed: Vec<_> = pairings.filter(|id| store.private_pairing_needs_review(owner.person, id)).collect();
+                if !unreviewed.is_empty() { return Err(unreviewed); }
+            }
+            Ok(CollaborationOwner {
+                person: owner.person.to_owned(), name: owner.name.to_owned(),
+                label: owner.label.to_owned(), authority_root: root.to_owned(),
+            })
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn collaboration_current(&self, enrollment: &str, pin: &str, person: &str) -> bool {
+        self.with_collaboration_owner(enrollment, pin, |owner, _, _| owner.person == person) == Some(true)
+    }
 
     pub(super) fn set_pin(&mut self, pin: &str) -> io::Result<()> {
         if self.blocked() || pin.len() != 64
@@ -169,8 +242,15 @@ fn block(registry: &RefCell<Devices>) {
     devices.fence_protected();
 }
 
-async fn apply_store(store: SharedStore, operation: Operation, fence: impl FnOnce() + Send + 'static) -> io::Result<Outcome> {
-    spawn_blocking(move || store.lock().map_err(|_| unavailable())?.apply(operation, fence)).await.map_err(|_| unavailable())?
+async fn apply_store(store: SharedStore, operation: Operation,
+    fence: impl FnOnce() + Send + 'static, cutoff: Option<Arc<()>>,
+) -> io::Result<Outcome> {
+    spawn_blocking(move || {
+        // The async caller can be cancelled while the worker is queued or
+        // committing. Keep its collaboration cutoff until the worker exits.
+        let _cutoff = cutoff;
+        store.lock().map_err(|_| unavailable())?.apply(operation, fence)
+    }).await.map_err(|_| unavailable())?
 }
 
 // The caller holds the operation gate from preflight until it hands off its
@@ -181,7 +261,7 @@ async fn process(registry: &RefCell<Devices>, operation: Operation) -> Response 
         _ => None,
     };
     let sweep = matches!(operation, Operation::Sweep);
-    let (store, fence, wait) = {
+    let (store, fence, wait, cutoff) = {
         let devices = registry.borrow();
         let authority = devices.authority();
         if authority.paused && operation.expands_authority() { return denied(Refusal::Unavailable); }
@@ -192,11 +272,19 @@ async fn process(registry: &RefCell<Devices>, operation: Operation) -> Response 
         };
         let fence = legacy.and_then(|id| devices.revocation_fence(id));
         let wait = fence.as_ref().filter(|_| revoke.is_some()).map(|fence| fence.signal());
-        (store.clone(), fence, wait)
+        // Register the cutoff on the same local executor that hands off
+        // collaboration work, before any worker can change owner eligibility.
+        #[cfg(target_os = "linux")]
+        let cutoff = (revoke.is_some() || matches!(operation, Operation::Network(Request::MakeTemporary { .. })))
+            .then(|| authority.collaboration_cutoff.clone());
+        #[cfg(not(target_os = "linux"))]
+        let cutoff = None;
+        (store.clone(), fence, wait, cutoff)
     };
     let outcome = apply_store(store.clone(), operation, move || {
         if let Some(fence) = fence { fence.close(); }
-    }).await;
+    }, cutoff.clone()).await;
+    drop(cutoff);
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(_) => { block(registry); return denied(Refusal::Unavailable); }
@@ -228,7 +316,7 @@ async fn reap(registry: &RefCell<Devices>, store: SharedStore, target: Option<&s
         }
     }
     if !completed.is_empty() {
-        match apply_store(store, Operation::Repaired(completed), || {}).await {
+        match apply_store(store, Operation::Repaired(completed), || {}, None).await {
             Ok(Outcome { projection: Some(projection), .. }) => registry.borrow_mut().authority_mut().links = projection,
             _ => { block(registry); return false; }
         }

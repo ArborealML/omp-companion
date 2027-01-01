@@ -18,10 +18,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::model::{GUESS_WINDOW, Link, MAX_GUESSES, Operation, State};
+#[cfg(target_os = "linux")]
+use super::model::SharedOwner;
 
 const SCHEMA: i64 = 1;
 const DATABASE: &str = "enrollment.sqlite3";
 const REQUIRED: &str = "enrollment.required";
+const CUTOFF: &str = "paired-only.required";
 const AUTHORITY: &str = "authority.json";
 const LOCK: &str = "authority.lock";
 const ERROR: &str = "Personal enrollment authority is unavailable. Restore the current independent authority record before starting this hub.";
@@ -45,13 +48,15 @@ struct Stamp {
     transition: String,
 }
 
-#[derive(Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Witness {
     schema: i64,
     pin: String,
     committed: Stamp,
     pending: Option<Stamp>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paired_only: bool,
 }
 
 pub(super) struct Store {
@@ -86,6 +91,16 @@ fn present(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+pub(super) fn local_cutoff(root: &Path) -> io::Result<bool> {
+    present(&root.join(CUTOFF))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn record_local_cutoff(root: &Path) -> io::Result<()> {
+    if !local_cutoff(root)? { sync_publish(root, CUTOFF, &[])?; }
+    Ok(())
 }
 
 fn independent_dir(root: &Path, path: PathBuf) -> io::Result<PathBuf> {
@@ -269,7 +284,7 @@ impl Store {
         tx.commit().map_err(storage)?;
         #[cfg(unix)]
         File::open(root)?.sync_all()?;
-        let witness = Witness { schema: SCHEMA, pin: pin.into(), committed: initial, pending: None };
+        let witness = Witness { schema: SCHEMA, pin: pin.into(), committed: initial, pending: None, paired_only: false };
         write_witness(&authority, &witness)?;
         Ok(Self { connection, state, authority, witness, guesses: VecDeque::new(), _lock: lock })
     }
@@ -311,6 +326,46 @@ impl Store {
     pub(super) fn pin(&self) -> &str { &self.witness.pin }
 
     pub(super) fn projection(&self) -> Projection { self.state.projection() }
+
+    pub(super) fn paired_only(&self) -> bool { self.witness.paired_only }
+
+    pub(super) fn require_paired_only(&mut self) -> io::Result<()> {
+        if self.witness.pending.is_some() || read_witness(&self.authority)? != self.witness {
+            return Err(unavailable());
+        }
+        if !self.witness.paired_only {
+            let cutoff = Witness { paired_only: true, ..self.witness.clone() };
+            write_witness(&self.authority, &cutoff)?;
+            self.witness = cutoff;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn private_pairing_needs_review(&self, owner: &str, legacy: &str) -> bool {
+        self.state.private_pairing_needs_review(owner, legacy)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn shared_owner(&self, enrollment: &str, pin: &str) -> Option<(SharedOwner<'_>, &Path)> {
+        use std::os::unix::fs::MetadataExt;
+
+        let owner = self.state.shared_owner(enrollment)?;
+        if self.witness.pin != pin || self.witness.pending.is_some() { return None; }
+        let directory = fs::symlink_metadata(&self.authority).ok()?;
+        let lease = fs::symlink_metadata(self.authority.join(LOCK)).ok()?;
+        let held = self._lock.metadata().ok()?;
+        let evidence = fs::symlink_metadata(self.authority.join(AUTHORITY)).ok()?;
+        if !directory.is_dir() || directory.mode() & 0o077 != 0 || self.authority.canonicalize().ok()? != self.authority
+            || ![&lease, &evidence].into_iter().all(|file| file.is_file() && file.mode() & 0o077 == 0
+                && file.nlink() == 1 && file.uid() == directory.uid())
+            || (lease.dev(), lease.ino()) != (held.dev(), held.ino())
+            || read_witness(&self.authority).ok()? != self.witness
+        {
+            return None;
+        }
+        Some((owner, &self.authority))
+    }
 
     pub(super) fn apply(&mut self, operation: Operation, fence: impl FnOnce()) -> io::Result<Outcome> {
         if read_witness(&self.authority)? != self.witness { return Err(unavailable()); }
@@ -390,7 +445,7 @@ mod tests {
         assert!(store.witness.committed == zero);
         drop(store);
 
-        let mut decision = Witness { schema: SCHEMA, pin: pin.clone(), committed: zero.clone(), pending: Some(one.clone()) };
+        let mut decision = Witness { schema: SCHEMA, pin: pin.clone(), committed: zero.clone(), pending: Some(one.clone()), paired_only: false };
         decision.pending.as_mut().unwrap().transition = Uuid::new_v4().to_string();
         write_witness(&independent, &decision).unwrap();
         assert!(matches!(open(&root, Some(independent.clone())), Open::Blocked));
@@ -402,7 +457,7 @@ mod tests {
         assert!(matches!(store.apply(Operation::AdminDevices, || {}).unwrap().response, Response::Devices { .. }));
         drop(store);
         // SQLite committed; the independent record was not finalized.
-        write_witness(&independent, &Witness { schema: SCHEMA, pin: pin.clone(), committed: zero.clone(), pending: Some(one.clone()) }).unwrap();
+        write_witness(&independent, &Witness { schema: SCHEMA, pin: pin.clone(), committed: zero.clone(), pending: Some(one.clone()), paired_only: false }).unwrap();
         let mut store = Store::restore(&root, independent.clone()).unwrap();
         assert!(store.witness.pending.is_none());
         assert!(store.witness.committed == one);
@@ -410,9 +465,56 @@ mod tests {
         let two = store.witness.committed.clone();
         drop(store);
 
-        write_witness(&independent, &Witness { schema: SCHEMA, pin, committed: one, pending: Some(two) }).unwrap();
+        write_witness(&independent, &Witness { schema: SCHEMA, pin, committed: one, pending: Some(two), paired_only: false }).unwrap();
         fs::write(root.join(DATABASE), old_database).unwrap();
         assert!(matches!(open(&root, Some(independent)), Open::Blocked));
+    }
+
+    #[test]
+    fn cutoff_survives_restoring_the_private_registry_without_its_marker() {
+        use crate::enrollment::Authority;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (root, independent) = fixture(&temp);
+        let pin = "a".repeat(64);
+        drop(Store::create(&root, independent.clone(), &pin).unwrap());
+        let old_database = fs::read(root.join(DATABASE)).unwrap();
+        let open = || Authority::open_with(&root, Some(independent.clone()));
+        let authority = open();
+        authority.check_paired_only(&root, false).unwrap();
+        authority.check_paired_only(&root, true).unwrap();
+        assert!(!local_cutoff(&root).unwrap());
+        authority.check_paired_only(&root, false).unwrap();
+
+        authority.record_paired_only(&root).unwrap();
+        assert!(local_cutoff(&root).unwrap());
+        assert!(authority.check_paired_only(&root, false).is_err());
+        drop(authority);
+        fs::remove_file(root.join(CUTOFF)).unwrap();
+        fs::write(root.join(DATABASE), old_database).unwrap();
+        let restored = open();
+        assert!(!restored.blocked());
+        restored.check_paired_only(&root, true).unwrap();
+        assert!(restored.check_paired_only(&root, false).is_err());
+    }
+
+    #[test]
+    fn existing_local_cutoff_is_carried_forward_to_the_independent_record() {
+        use crate::enrollment::Authority;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (root, independent) = fixture(&temp);
+        drop(Store::create(&root, independent.clone(), &"b".repeat(64)).unwrap());
+        record_local_cutoff(&root).unwrap();
+        let open = || Authority::open_with(&root, Some(independent.clone()));
+        let authority = open();
+        assert!(authority.check_paired_only(&root, false).is_err());
+        authority.check_paired_only(&root, true).unwrap();
+        drop(authority);
+        fs::remove_file(root.join(CUTOFF)).unwrap();
+        let restored = open();
+        assert!(!restored.blocked());
+        assert!(restored.check_paired_only(&root, false).is_err());
     }
 
     #[test]
