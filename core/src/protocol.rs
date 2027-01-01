@@ -1003,6 +1003,9 @@ pub enum Client {
         request: String,
         action: crate::providers::Action,
     },
+    Usage {
+        request: String,
+    },
     Idle {
         request: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1293,6 +1296,10 @@ pub enum Server {
         request: String,
         event: crate::providers::Event,
     },
+    Usage {
+        request: String,
+        snapshot: Option<crate::usage::Snapshot>,
+    },
     QueuePreview {
         id: String,
         request: String,
@@ -1392,6 +1399,8 @@ pub enum Server {
         shell: bool,
         #[serde(default)]
         providers: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        usage: bool,
         #[serde(default)]
         handoffs: bool,
         #[serde(default)]

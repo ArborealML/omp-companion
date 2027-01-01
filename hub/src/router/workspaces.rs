@@ -51,6 +51,7 @@ impl Peer {
                 grants.is_some_and(|current| current.has_changed().is_ok() && current.borrow().contains_key(id))
             }),
             providers: can_manage,
+            usage: can_manage,
             handoffs: can_manage,
             explorer: can_manage,
             editor: self

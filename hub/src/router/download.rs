@@ -30,6 +30,7 @@ pub(super) fn request_id(client: &Client) -> Option<&str> {
         | Client::Idle { request, .. }
         | Client::Explorer { request, .. }
         | Client::Settings { request, .. }
+        | Client::Usage { request }
         | Client::Review { request, .. }
         | Client::Receipt { request, .. }
         | Client::AgentChat { request, .. }

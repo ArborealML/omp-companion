@@ -13,6 +13,7 @@ pub mod providers;
 pub mod restricted_writer;
 pub mod sessions;
 pub mod terminal;
+pub mod usage;
 pub mod verified_transport;
 #[cfg(windows)]
 pub mod windows_host;

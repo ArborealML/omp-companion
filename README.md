@@ -1,6 +1,6 @@
 # omp-companion
 
-This repository contains [Arbalest Hub](hub/) and the [shared Rust code](core/) for Arbalest 0.2.84. The hub connects clients to local Oh My Pi (OMP) sessions. The desktop app and the CLI are separate programs. The architecture and handoff notes describe the original proposal.
+This repository contains [Arbalest Hub](hub/) and the [shared Rust code](core/) for Arbalest 0.2.85. The hub connects clients to local Oh My Pi (OMP) sessions. The desktop app and the CLI are separate programs. The architecture and handoff notes describe the original proposal.
 
 ## Build the hub
 
@@ -14,6 +14,8 @@ cargo build --locked -p omp-hub
 The script fetches a pinned [Tern](https://github.com/stencil-hq/tern) revision and applies the terminal patch. See the [Tern license](tern-LICENSE). Run the script again after `cargo clean`.
 
 The default build serves personal sessions. The Linux `restricted-chat` feature adds support for shared chats. Building it does not enable sharing. Hosting requires separate local enrollment, a restricted writer and a verified model service. This repository does not include those programs. Do not substitute a personal CLI or give guests private pairing keys.
+
+Paired personal clients can request model usage if the managed CLI supports `omp usage --json --redact --no-extensions`. The hub shares a one-minute cache across devices. It sends quota windows and billing information without account names or raw provider responses.
 
 On Windows, the build produces `target/debug/omp-hub.exe`. Run `cargo test --locked -p omp-core --test windows_host` for the Windows host checks. Submit fixes against `main`. Include the failing command and the result after the fix. Do not post tokens or private session data.
 

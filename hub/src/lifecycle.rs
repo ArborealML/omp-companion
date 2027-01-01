@@ -31,6 +31,7 @@ use crate::{
  mod folders;
  mod idle;
  mod tuning;
+ mod usage;
  mod workspaces;
  
  pub(super) use idle::{Settings as IdleSettings, SleepReservation};
@@ -617,6 +618,13 @@ impl Manager {
         .await
     }
 
+    fn cli_command(&self) -> AsyncCommand {
+        let mut command = AsyncCommand::new(&self.omp);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    }
+
     fn profile_helper(
         self: Arc<Self>,
         operation: &str,
@@ -633,9 +641,7 @@ impl Manager {
         };
         let (profile_dev, profile_ino) = self.profile_identity;
         let (cwd_dev, cwd_ino) = cwd_identity;
-        let mut command = AsyncCommand::new(&self.omp);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut command = self.cli_command();
         command
             .args(["--companion-lifecycle", operation])
             .current_dir(cwd)

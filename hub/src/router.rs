@@ -12,6 +12,7 @@ mod terminal;
 #[cfg(target_os = "linux")]
 pub(crate) use terminal::isolate_sudo;
 mod uploads;
+mod usage;
 mod workbench;
 mod workspaces;
 use std::{
@@ -676,6 +677,7 @@ pub struct Hub {
     image_slots: Arc<Semaphore>,
     settings_slots: Arc<Semaphore>,
     provider_slot: Arc<Semaphore>,
+    usage: usage::Usage,
     explorer_slots: Arc<Semaphore>,
     evidence: HashMap<String, explorer::Waiting>,
     saved_by: VecDeque<(String, String)>,
@@ -750,6 +752,7 @@ impl Hub {
                 image_slots: Arc::new(Semaphore::new(MAX_FILE_JOBS)),
                 settings_slots: Arc::new(Semaphore::new(MAX_SETTINGS_JOBS)),
                 provider_slot: Arc::new(Semaphore::new(1)),
+                usage: usage::Usage::default(),
                 explorer_slots: Arc::new(Semaphore::new(MAX_FILE_JOBS)),
                 saved_by: VecDeque::new(),
                 evidence: HashMap::new(),
@@ -841,6 +844,7 @@ impl Hub {
         let Some(old) = self.peers.remove(&peer) else {
             return;
         };
+        self.usage.leave(peer);
         self.checkpoint
             .take_if(|p| p.owner == peer || p.client == peer);
         self.restores.retain(|r| r.peer != peer);
@@ -2738,6 +2742,7 @@ impl Hub {
                     edit,
                 }) => self.settings(peer, request, project, edit),
                 Ok(Client::Providers { request, action }) => self.providers(peer, request, action),
+                Ok(Client::Usage { request }) => self.usage(peer, request),
                 Ok(Client::Air { request, action }) => self.manage_air(peer, request, action),
                 Ok(Client::Tune {
                     request,
