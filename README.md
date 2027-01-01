@@ -18,6 +18,25 @@ Cross-platform companion app and local host control plane for driving live **Oh 
 - **Local-first / Tailscale-first:** No third-party cloud relay, analytics, or mandatory Google FCM dependency (Tailscale SSE/WebSocket foreground service on Android, optional UnifiedPush/ntfy/Web Push fallback).
 - **Portable client:** Target **Flutter** or **Avalonia** (see [ARCHITECTURE.md](./ARCHITECTURE.md#4-client-framework-trade-offs-flutter-vs-avalonia)) backed by a clean, toolkit-agnostic host control plane.
 
+## Arbalest on Windows: brightness flicker with G-SYNC
+
+If the whole display changes brightness when you hover over buttons or move the
+text cursor with the arrow keys, try excluding just `arbalest.exe` from G-SYNC.
+This leaves global G-SYNC and other applications alone. Avoid forcing **Fixed
+Refresh**: it can cause flicker when moving the mouse over other windows.
+
+From the repository root in 64-bit Windows PowerShell with the NVIDIA driver installed:
+
+```powershell
+.\scripts\Set-ArbalestGSyncExclusion.ps1 -WhatIf  # preview without saving
+.\scripts\Set-ArbalestGSyncExclusion.ps1
+```
+
+Fully quit and reopen Arbalest. Check button hover, cursor movement and mouse
+movement with another app focused. The script won't overwrite an existing
+NVIDIA profile. To undo, run `.\scripts\Set-ArbalestGSyncExclusion.ps1 -Remove`
+and restart Arbalest. This removes only the unmodified profile created by the script.
+
 ## Related ArborealML repositories
 
 - `ArborealML/oh-my-pi` — Local-first OMP fork (`main`: upstream minus telemetry; `arboreal`: enhancements including Mermaid/image rendering in `collab-web`).
