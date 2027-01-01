@@ -4,6 +4,8 @@
 mod air;
 mod alerts;
 mod devices;
+#[cfg(windows)]
+mod elevation;
 mod enrollment;
 mod git_review;
 mod lifecycle;
@@ -591,8 +593,10 @@ fn inspect(args: &[OsString]) -> io::Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
     #[cfg(windows)]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--companion-inspect")) {
-        return inspect(&env::args_os().skip(2).collect::<Vec<_>>());
+    match env::args_os().nth(1).as_deref().and_then(|arg| arg.to_str()) {
+        Some("--companion-inspect") => return inspect(&env::args_os().skip(2).collect::<Vec<_>>()),
+        Some(elevation::FLAG) => std::process::exit(elevation::run(env::args_os().skip(2))?),
+        _ => (),
     }
     let (root, paired_only, client_lock) = match invocation()? {
         Invocation::Admin(command) => return devices::run_cli(command).await,
