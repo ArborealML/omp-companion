@@ -1,6 +1,6 @@
 # omp-companion
 
-This repository contains [Arbalest Hub](hub/) and the [shared Rust code](core/) for Arbalest 0.2.86. The hub connects clients to local Oh My Pi (OMP) sessions. The desktop app and the CLI are separate programs. The architecture and handoff notes describe the original proposal.
+This repository contains [Arbalest Hub](hub/) and the [shared Rust code](core/) for Arbalest 0.2.87. The hub connects clients to local Oh My Pi (OMP) sessions. The desktop app and the CLI are separate programs. The architecture and handoff notes describe the original proposal.
 
 ## Build the hub
 
@@ -16,6 +16,8 @@ The script fetches a pinned [Tern](https://github.com/stencil-hq/tern) revision 
 The default build serves personal sessions. The Linux `restricted-chat` feature adds support for shared chats. Building it does not enable sharing. Hosting requires separate local enrollment, a restricted writer and a verified model service. This repository does not include those programs. Do not substitute a personal CLI or give guests private pairing keys.
 
 Paired personal clients can request remaining quota. The hub runs `omp usage --json --redact --no-extensions` and checks Antigravity separately with `agy usage --json` when installed. It shares a one-minute cache across devices and sends quota windows and billing information without account names or raw provider responses.
+
+The hub keeps a limited history of quota readings in memory for paired clients. It does not send account identifiers. A restart clears the history. An updated CLI can also supply message IDs for replies in the current chat.
 
 To link a phone from a verified laptop, set `OMP_HUB_PRIVATE_LINKING=1` on a `--paired-only` personal hub without sharing. Compare the confirmation phrase on both devices. Shell access requires separate approval from a device with shell permission. Each device gets a separate key. Disabling linking does not revoke issued keys. Keep the latest `private-link-denials.json` when restoring the registry. Restoring an old copy of the entire device directory can undo revocations.
 

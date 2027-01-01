@@ -156,6 +156,49 @@ async fn usage_requires_pairing_and_managed_profile_and_coalesces_across_clients
 }
 
 #[tokio::test]
+async fn quota_history_is_shared_and_an_unrelated_managed_profile_starts_empty() {
+    LocalSet::new().run_until(async {
+        let f = Fixture::new("cat observation");
+        let (a, _a, mut a_rx) = f.connect(true);
+        let (b, _b, mut b_rx) = f.connect(true);
+        let (guest, _guest, mut guest_rx) = f.connect(false);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let data = |at, used| serde_json::json!({"reports":[{
+            "provider":"example", "fetchedAt":at, "metadata": {"credentialId": 7777777},
+            "limits":[{"label":"Weekly","amount":{"usedFraction":used}}]
+        }]}).to_string();
+        fs::write(f.profile.join("observation"), data(now - 6 * 60_000, 0.2)).unwrap();
+        f.send(a, "sample one");
+        let first = reply_of(&mut a_rx, "sample one").await.unwrap();
+        assert_eq!(first.history.as_ref().unwrap()[0].points[0].used, 20);
+        f.send(b, "same sample");
+        assert_eq!(reply_of(&mut b_rx, "same sample").await.as_ref(), Some(&first));
+
+        fs::write(f.profile.join("observation"), data(now, 0.3)).unwrap();
+        {
+            let mut hub = f.hub.borrow_mut();
+            let cache = hub.usage.cache.as_mut().unwrap();
+            cache.received = cache.received.checked_sub(CACHE_LIFETIME).unwrap();
+        }
+        f.send(b, "sample two");
+        let second = reply_of(&mut b_rx, "sample two").await.unwrap();
+        let trace = &second.history.as_ref().unwrap()[0];
+        assert_eq!(trace.points.iter().map(|point| point.used).collect::<Vec<_>>(), [20, 30]);
+        assert!(!serde_json::to_string(&second).unwrap().contains("credentialId"));
+        f.send(guest, "unpaired history");
+        assert!(reply_of(&mut guest_rx, "unpaired history").await.is_none());
+
+        let different = Fixture::new("cat observation");
+        fs::write(different.profile.join("observation"), data(now, 0.9)).unwrap();
+        f.hub.borrow_mut().manager = different.hub.borrow().manager.clone();
+        f.send(a, "different profile");
+        let clean = reply_of(&mut a_rx, "different profile").await.unwrap();
+        let trace = &clean.history.as_ref().unwrap()[0];
+        assert_eq!(trace.points.iter().map(|point| point.used).collect::<Vec<_>>(), [90]);
+    }).await;
+}
+
+#[tokio::test]
 async fn usage_revoked_before_spawn_does_not_touch_the_profile() {
     LocalSet::new().run_until(async {
         let f = Fixture::new(QUOTAS).with_native(NATIVE_QUOTAS);

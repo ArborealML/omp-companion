@@ -32,7 +32,7 @@ impl Manager {
         self.native_usage.as_ref().is_some_and(NativeHost::available)
     }
 
-    pub(crate) async fn read_usage(&self, authorized: impl Fn() -> bool) -> Option<Snapshot> {
+    pub(crate) async fn read_usage(&self, authorized: impl Fn() -> bool) -> Option<(Snapshot, Vec<Option<u64>>, bool)> {
         let available = || authorized() && self.usage_profile_available();
         if !available() { return None; }
         let (omp, native) = tokio::join!(
@@ -45,7 +45,7 @@ impl Manager {
             }
         );
         if !available() { return None; }
-        let Some(mut native) = native else { return omp; };
+        let Some(mut native) = native else { return omp.map(|(snapshot, ids)| (snapshot, ids, false)); };
         if !self.native_usage_available() {
             // The native command may finish before OMP. Recheck its account
             // home before publishing anything from the completed probe.
@@ -53,15 +53,27 @@ impl Manager {
             native.fetched_at = 0;
             native.state = State::Unavailable;
         }
-        let mut snapshot = omp.unwrap_or_else(|| Snapshot { omp_unavailable: true, ..Snapshot::default() });
+        let (mut snapshot, mut ids) = omp.unwrap_or_else(|| (
+            Snapshot { omp_unavailable: true, ..Snapshot::default() }, Vec::new(),
+        ));
         // The native account is not an OMP credential pool. In particular, a
         // missing extension report must not appear as a second native account.
-        snapshot.reports.retain(|report| report.provider != native.provider);
+        let mut index = 0;
+        snapshot.reports.retain(|report| {
+            if report.provider == native.provider {
+                ids.remove(index);
+                false
+            } else {
+                index += 1;
+                true
+            }
+        });
         snapshot.reports.push(native);
-        Some(snapshot)
+        ids.push(None);
+        Some((snapshot, ids, true))
     }
 
-    async fn redacted_usage(&self, available: &impl Fn() -> bool) -> Option<Snapshot> {
+    async fn redacted_usage(&self, available: &impl Fn() -> bool) -> Option<(Snapshot, Vec<Option<u64>>)> {
         let mut command = self.cli_command();
         command
             .args(["usage", "--json", "--redact", "--no-extensions"])
@@ -384,7 +396,7 @@ fn project_report(row: &Value) -> Option<Report> {
     })
 }
 
-fn project(data: &[u8]) -> Option<Snapshot> {
+fn project(data: &[u8]) -> Option<(Snapshot, Vec<Option<u64>>)> {
     let payload: Value = serde_json::from_slice(data).ok()?;
     let reports = payload["reports"].as_array()?;
     let unavailable = [
@@ -401,16 +413,21 @@ fn project(data: &[u8]) -> Option<Snapshot> {
     }
     // Only the provider name and the reason category survive from an
     // account that has no report.
-    let reports = reports.iter().filter_map(project_report)
-        .chain(unavailable.into_iter().flat_map(|(rows, state)| rows.iter().filter_map(move |row| Some(Report {
+    let (reports, ids) = reports.iter().filter_map(|row| {
+        // This durable row ID is for in-process series matching only. It is
+        // never a field of Report, nor a value sent to a client.
+        let id = row["metadata"]["credentialId"].as_u64().filter(|id| (1..=MAX_NUMBER).contains(id));
+        Some((project_report(row)?, id))
+    }).chain(unavailable.into_iter().flat_map(|(rows, state)| rows.iter().filter_map(move |row| {
+        Some((Report {
             provider: identifier(&row["provider"])?.into(),
             fetched_at: 0,
             limits: Vec::new(),
             billing: Billing::Unknown,
             state,
-        }))))
-        .collect();
-    Some(Snapshot { reports, ..Snapshot::default() })
+        }, None))
+    }))).unzip();
+    Some((Snapshot { reports, ..Snapshot::default() }, ids))
 }
 
 #[cfg(test)]

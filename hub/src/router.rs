@@ -5899,6 +5899,7 @@ printf '{"revision":"current","entries":[]}\n'
                 live.branch = "main".into();
                 live.shared_folders.push(folder.into());
                 live.messages.push(sessions::Message {
+                    entry_id: None,
                     role: "assistant".into(),
                     tool: None,
                     timestamp: None,
@@ -6115,6 +6116,7 @@ printf '{"revision":"current","entries":[]}\n'
                             positions: vec![[1, 0]]
                         },
                         messages: vec![sessions::Message {
+                            entry_id: None,
                             role: "assistant".into(),
                             text: reply.into(),
                             tool: None,
@@ -6205,6 +6207,7 @@ printf '{"revision":"current","entries":[]}\n'
                 Server::Result { error: Some(error), .. } if error == FILE_PATH_DENIED));
 
             live.messages.push(sessions::Message {
+                entry_id: None,
                 role: "assistant".into(), text: reply.into(), tool: None, timestamp: None,
             });
             live.history.as_mut().unwrap().positions.push([4,0]);
@@ -6253,6 +6256,7 @@ printf '{"revision":"current","entries":[]}\n'
                 let mut live = state();
                 live.branch = "main".into();
                 live.messages = vec![sessions::Message {
+                    entry_id: None,
                     role: "assistant".into(),
                     text: "![First](first.png)\n\n![Last](last.png)".into(),
                     tool: None,
@@ -6327,8 +6331,8 @@ printf '{"revision":"current","entries":[]}\n'
             let mut live = state();
             live.branch = "main".into();
             live.messages = vec![
-                sessions::Message { role: "image".into(), text: "x".repeat(sessions::MAX_TRANSCRIPT_IMAGE_BYTES), tool: None, timestamp: None },
-                sessions::Message { role: "assistant".into(), text: "![Last](last.png) ![Hidden](../secret.png)".into(), tool: None, timestamp: None },
+                sessions::Message { entry_id: None, role: "image".into(), text: "x".repeat(sessions::MAX_TRANSCRIPT_IMAGE_BYTES), tool: None, timestamp: None },
+                sessions::Message { entry_id: None, role: "assistant".into(), text: "![Last](last.png) ![Hidden](../secret.png)".into(), tool: None, timestamp: None },
             ];
             file_state(&mut hub.borrow_mut(), bridge, &live, Some(&root));
             hub.borrow_mut().open(client, "a".into(), false);
@@ -6371,6 +6375,7 @@ printf '{"revision":"current","entries":[]}\n'
                 live.branch = "main".into();
                 live.stream = Some("![Last](last.png)".into());
                 live.messages = vec![sessions::Message {
+                    entry_id: None,
                     role: "image".into(),
                     text: "x".repeat(sessions::MAX_TRANSCRIPT_IMAGE_BYTES),
                     tool: None,
@@ -6512,6 +6517,7 @@ printf '{"revision":"current","entries":[]}\n'
              fixture.put(".local/migration-plan/working/06/other.md");
              live.stream = Some(format!("[Report](report.txt) [Draft]({handoff}) [Private](.local/private.md) [Study]({study})"));
             live.messages.push(sessions::Message {
+                entry_id: None,
                 role: "reasoning".into(),
                 text: "[Unpublished](reasoning-only.txt) ![Diagram](chart.png)".into(),
                 tool: None,
@@ -6629,6 +6635,7 @@ printf '{"revision":"current","entries":[]}\n'
             fixture.put("thought.txt");
             fixture.put("approval.txt");
             let projected = |role: &str, path: &str| sessions::Message {
+                entry_id: None,
                 role: role.into(),
                 text: format!("[File]({path})"),
                 tool: None,
@@ -6682,7 +6689,7 @@ printf '{"revision":"current","entries":[]}\n'
                 request,
                 branch: "branch".into(),
                 history: Default::default(),
-                messages: vec![sessions::Message { role: "assistant".into(), text: "[History](history.txt)".into(), tool: None, timestamp: None }],
+                messages: vec![sessions::Message { entry_id: None, role: "assistant".into(), text: "[History](history.txt)".into(), tool: None, timestamp: None }],
                 images: Default::default(),
             })));
             assert!(matches!(file_response(&mut frames, "request", "h").await, Server::History { .. }));
@@ -6753,6 +6760,7 @@ printf '{"revision":"current","entries":[]}\n'
 
     fn attachment_message(role: &str, text: String) -> sessions::Message {
         sessions::Message {
+            entry_id: None,
             role: role.into(),
             text,
             tool: None,
@@ -7086,6 +7094,7 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
         let mut saved = state();
         saved.session.live = false;
         let reply = |text: &str| sessions::Message {
+            entry_id: None,
             role: "assistant".into(),
             text: text.into(),
             tool: None,
@@ -7147,18 +7156,21 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
         saved.session.live = false;
         saved.messages = vec![
             sessions::Message {
+                entry_id: None,
                 role: "assistant".into(),
                 text: String::new(),
                 tool: None,
                 timestamp: None,
             },
             sessions::Message {
+                entry_id: None,
                 role: "reasoning".into(),
                 text: "Checking".into(),
                 tool: None,
                 timestamp: None,
             },
             sessions::Message {
+                entry_id: None,
                 role: "image".into(),
                 text: "data:image/png;base64,AAAA".into(),
                 tool: None,
@@ -7338,12 +7350,14 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
         saved.session.live = false;
         saved.messages = vec![
             sessions::Message {
+                entry_id: None,
                 role: "reasoning".into(),
                 text: "r".repeat(4096),
                 tool: None,
                 timestamp: None,
             },
             sessions::Message {
+                entry_id: None,
                 role: "assistant".into(),
                 text: "a".repeat(MAX_BYTES - 2048),
                 tool: None,
@@ -7361,6 +7375,7 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
     fn reasoning_never_occupies_the_markdown_field_seen_by_legacy_peers() {
         for role in ["reasoning", "reasoningSummary"] {
             let message = sessions::Message {
+                entry_id: None,
                 role: role.into(),
                 text: "![screenshot](private.png) [file](private.txt)".into(),
                 tool: None,
@@ -7469,6 +7484,7 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
         saved.session.live = false;
         saved.session.manageable = true;
         let row = |role: &str, text: &str| sessions::Message {
+            entry_id: None,
             role: role.into(),
             text: text.into(),
             timestamp: None,
@@ -7513,6 +7529,7 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
         saved.session.live = false;
         saved.session.manageable = true;
         saved.messages.push(sessions::Message {
+            entry_id: None,
             role: "toolResult".into(),
             text: "\0".repeat(MAX_BYTES / 5),
             timestamp: None,
@@ -7532,6 +7549,7 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
         let mut saved = state();
         saved.session.live = false;
         saved.messages.push(omp_core::sessions::Message {
+            entry_id: None,
             role: "assistant".into(),
             text: "a".repeat(MAX_BYTES),
             tool: None,

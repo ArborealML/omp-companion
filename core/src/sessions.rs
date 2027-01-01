@@ -147,6 +147,8 @@ pub struct HandoffRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(from = "WireMessage<String, Tool>")]
 pub struct Message {
+    /// Source journal entry, shared by the visible parts of one message.
+    pub entry_id: Option<String>,
     pub role: String,
     pub text: String,
     pub tool: Option<Tool>,
@@ -158,6 +160,8 @@ pub struct Message {
 // roles as Markdown. Keep display-only text in a field both will ignore.
 #[derive(Serialize, Deserialize)]
 struct WireMessage<S, T> {
+    #[serde(rename = "entryId", skip_serializing_if = "Option::is_none")]
+    entry_id: Option<S>,
     role: S,
     text: S,
     #[serde(rename = "reasoningText", skip_serializing_if = "Option::is_none")]
@@ -172,6 +176,7 @@ impl Serialize for Message {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let reasoning = self.is_display_only();
         WireMessage {
+            entry_id: self.entry_id.as_deref(),
             role: self.role.as_str(),
             text: if reasoning { "" } else { &self.text },
             reasoning_text: reasoning.then_some(self.text.as_str()),
@@ -185,6 +190,7 @@ impl Serialize for Message {
 impl From<WireMessage<String, Tool>> for Message {
     fn from(row: WireMessage<String, Tool>) -> Self {
         let mut message = Self {
+            entry_id: row.entry_id.filter(|id| valid_entry_id(id)),
             role: row.role,
             text: row.text,
             tool: row.tool,
@@ -346,6 +352,15 @@ fn remap_saved_range<'a>(
             ranges.next();
         }
     }
+}
+
+fn valid_entry_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn source_id(record: &Value) -> Option<&str> {
+    record["id"].as_str().filter(|id| valid_entry_id(id))
 }
 
 impl Message {
@@ -931,6 +946,7 @@ fn load_transcript(
                     };
                     remaining = left;
                     Some(Message {
+                        entry_id: source_id(&record).map(str::to_owned),
                         role: role.into(),
                         text,
                         tool: None,
@@ -1613,6 +1629,7 @@ impl SavedImages {
     fn push(&mut self, out: &mut Vec<Message>, block: &Value, timestamp: Option<i64>) {
         let row = out.len();
         out.push(Message {
+            entry_id: None,
             role: "image".into(),
             text: String::new(),
             tool: None,
@@ -2229,6 +2246,7 @@ impl<'a> SavedReason<'a> {
 
     fn message(self) -> Message {
         Message {
+            entry_id: None,
             role: self.role.into(),
             text: self.text.to_owned(),
             tool: None,
@@ -2269,6 +2287,7 @@ impl SavedReasons {
             }
         } else {
             out.push(Message {
+                entry_id: None,
                 role: "assistant".into(),
                 text,
                 tool: None,
@@ -2364,6 +2383,7 @@ fn insert_reasons(
         {
             let part = &message.text[start..offset];
             out.push(Message {
+                entry_id: message.entry_id.clone(),
                 role: "assistant".into(),
                 text: part.to_owned(),
                 tool: None,
@@ -2617,11 +2637,13 @@ fn render(
             let message = &record["message"];
             let role = string(message, "role");
             let content = &message["content"];
+            let start = out.len();
             match role {
                 "user" if visible_user(message) => {
                     let text = content_text(content);
                     if !text.trim().is_empty() {
                         out.push(Message {
+                            entry_id: None,
                             role: role.into(),
                             text,
                             tool: None,
@@ -2653,6 +2675,7 @@ fn render(
                         .map(|timeline| (Some(timeline.op), timeline.started))
                         .unwrap_or_default();
                     out.push(Message {
+                        entry_id: None,
                         role: role.into(),
                         text: content_text(content),
                         timestamp: saved_message_timestamp(message, "timestamp"),
@@ -2706,6 +2729,15 @@ fn render(
                 }
                 "custom" | "hookMessage" => render_custom(message, out, images),
                 _ => {}
+            }
+            if matches!(role, "user" | "assistant")
+                && let Some(id) = source_id(record)
+            {
+                for part in &mut out[start..] {
+                    if matches!(part.role.as_str(), "user" | "assistant" | "image") {
+                        part.entry_id = Some(id.to_owned());
+                    }
+                }
             }
         }
         Kind::Custom => {
@@ -2815,6 +2847,7 @@ fn provider_row(
         return;
     }
     out.push(Message {
+        entry_id: None,
         role: if matches!(status, "pending" | "in_progress") {
             "toolCall"
         } else {
@@ -3004,6 +3037,7 @@ fn render_assistant(
                 .find_map(|key| args[key].as_str())
                 .unwrap_or_default();
             out.push(Message {
+                entry_id: None,
                 role: "toolCall".into(),
                 text: if args.is_null() {
                     String::new()
@@ -3043,6 +3077,7 @@ fn render_custom(message: &Value, out: &mut Vec<Message>, images: &mut SavedImag
         && let Some(request) = handoff_request(&message["details"])
     {
         out.push(Message {
+            entry_id: None,
             role: "toolResult".into(),
             text: String::new(),
             tool: Some(Tool {
@@ -3161,6 +3196,7 @@ fn append_code(text: &mut String, language: &str, code: &str) {
 fn push(out: &mut Vec<Message>, role: &str, text: String) {
     if !text.trim().is_empty() {
         out.push(Message {
+            entry_id: None,
             role: role.to_owned(),
             text,
             tool: None,
@@ -3186,6 +3222,24 @@ mod tests {
         )
         .unwrap()
         .messages
+    }
+
+    #[test]
+    fn reply_ids_follow_visible_saved_parts_but_not_reasoning_or_unsafe_references() {
+        let rows = transcript(concat!(
+            r#"{"type":"message","id":"input_1","parentId":null,"message":{"role":"user","content":"Check"}}"#, "\n",
+            r#"{"type":"message","id":"Reply-2","parentId":"input_1","message":{"role":"assistant","content":[{"type":"text","text":"First"},{"type":"thinking","summary":false,"thinking":"hidden"},{"type":"text","text":"second"}]}}"#
+        ));
+        let wire = serde_json::to_value(&rows).unwrap();
+        assert_eq!(wire[0]["entryId"], "input_1");
+        assert_eq!(wire[1]["entryId"], "Reply-2");
+        assert!(wire[2].get("entryId").is_none());
+        assert_eq!(wire[3]["entryId"], "Reply-2");
+        assert_eq!(serde_json::from_value::<Vec<Message>>(wire).unwrap(), rows);
+        for bad in ["", "../other", "a?turns=2", "name\ntext", &"a".repeat(129)] {
+            let row: Message = serde_json::from_value(json!({"role":"user","entryId":bad,"text":"Check"})).unwrap();
+            assert_eq!(row.entry_id, None);
+        }
     }
 
     #[test]

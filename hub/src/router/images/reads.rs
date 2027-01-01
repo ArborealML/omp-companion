@@ -227,6 +227,7 @@ mod tests {
             ..Default::default()
         };
         let row = |role: &str, text: &str, tool| Message {
+            entry_id: None,
             role: role.into(),
             text: text.into(),
             tool,

@@ -3,7 +3,7 @@ use serde_json::json;
 use super::*;
 
 fn snapshot(payload: Value) -> Snapshot {
-    project(&serde_json::to_vec(&payload).unwrap()).unwrap()
+    project(&serde_json::to_vec(&payload).unwrap()).unwrap().0
 }
 
 #[test]
@@ -151,7 +151,21 @@ fn usage_respects_explicit_exhaustion_and_does_not_round_nonzero_allowance_to_ze
 fn usage_rejects_diagnostics_and_distinguishes_empty_snapshots() {
     assert!(project(b"Unstructured provider diagnostic").is_none());
     assert!(project(br#"{"error":"Private stderr"}"#).is_none());
-    assert!(project(br#"{"reports":[]}"#).unwrap().reports.is_empty());
+    assert!(project(br#"{"reports":[]}"#).unwrap().0.reports.is_empty());
+}
+
+#[test]
+fn history_ids_survive_filtered_rows_but_never_serialize() {
+    let (snap, ids) = project(br#"{"reports":[
+        {"provider":"broken/provider","metadata":{"credentialId":12}},
+        {"provider":"known","metadata":{"credentialId":7164}},
+        {"provider":"unknown"}
+    ],"accountsWithoutUsage":[{"provider":"missing","credentialId":48}]}"#).unwrap();
+    assert_eq!(ids, [Some(7164), None, None]);
+    assert_eq!(snap.reports.iter().map(|report| report.provider.as_str()).collect::<Vec<_>>(),
+        ["known", "unknown", "missing"]);
+    let wire = serde_json::to_string(&snap).unwrap();
+    assert!(!wire.contains("7164") && !wire.contains("credentialId"));
 }
 
 #[test]
