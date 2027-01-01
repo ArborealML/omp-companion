@@ -13,10 +13,13 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_CANCELLED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+    Foundation::{ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
     System::{
         Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
-        Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+        Threading::{
+            CreateEventW, EVENT_MODIFY_STATE, GetExitCodeProcess, INFINITE, OpenEventW, SetEvent,
+            WaitForSingleObject,
+        },
     },
     UI::{
         Shell::{
@@ -28,6 +31,66 @@ use windows_sys::Win32::{
 };
 
 pub const FLAG: &str = "--companion-elevate";
+const RECEIPT: &str = "OMP_ELEVATION_RECEIPT";
+
+// No exit code is reserved: a real program can itself return ERROR_CANCELLED.
+// ConPTY cannot pass arbitrary handles through to the helper. Use a per-launch
+// event to confirm that the helper actually observed a process exit.
+pub struct Receipt {
+    id: String,
+    event: OwnedHandle,
+}
+
+fn event_name(id: uuid::Uuid) -> Vec<u16> {
+    wide(OsStr::new(&format!(r"Local\Arbalest-exit-{id}")))
+}
+
+impl Receipt {
+    pub fn new() -> io::Result<Self> {
+        let id = uuid::Uuid::new_v4();
+        let name = event_name(id);
+        // SAFETY: default security, no inheritance, NUL-terminated local name.
+        let event = unsafe {
+            let handle = CreateEventW(ptr::null(), 1, 0, name.as_ptr());
+            let error = io::Error::last_os_error();
+            if handle.is_null() {
+                return Err(error);
+            }
+            let event = OwnedHandle::from_raw_handle(handle);
+            if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+                return Err(error);
+            }
+            event
+        };
+        Ok(Self {
+            id: id.to_string(),
+            event,
+        })
+    }
+
+    pub fn environment(&self) -> [(String, String); 1] {
+        [(RECEIPT.into(), self.id.clone())]
+    }
+
+    pub fn confirmed_exit(self, code: Option<i32>) -> Option<i32> {
+        // SAFETY: the event stays open throughout this nonblocking query.
+        code.filter(|_| unsafe {
+            WaitForSingleObject(self.event.as_raw_handle(), 0) == WAIT_OBJECT_0
+        })
+    }
+}
+
+fn open_receipt(id: &str) -> io::Result<OwnedHandle> {
+    let name = event_name(id.parse().map_err(|_| io::ErrorKind::InvalidInput)?);
+    // SAFETY: the name is NUL-terminated and a successful open transfers ownership.
+    unsafe {
+        let handle = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(handle))
+    }
+}
 
 // Never let ShellExecute resolve a document association, script, or PATH name.
 pub fn executable(file: &str) -> bool {
@@ -52,15 +115,27 @@ pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<i32> {
         );
         return Ok(ERROR_INVALID_PARAMETER as i32);
     }
+    let receipt = open_receipt(&env::var(RECEIPT).map_err(|_| io::ErrorKind::InvalidInput)?)?;
     eprintln!(
         "Check the Windows UAC prompt on the host. Use the new window for input or to stop the program."
     );
-    match launch(&command, &env::current_dir()?, "runas") {
+    report(&receipt, launch(&command, &env::current_dir()?, "runas"))
+}
+
+fn report(receipt: &OwnedHandle, outcome: io::Result<i32>) -> io::Result<i32> {
+    match outcome {
+        Ok(code) => {
+            // SAFETY: the helper holds EVENT_MODIFY_STATE until it exits.
+            if unsafe { SetEvent(receipt.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(code)
+        }
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => {
             eprintln!("Windows elevation cancelled. The command did not start.");
             Ok(ERROR_CANCELLED as i32)
         }
-        result => result,
+        Err(error) => Err(error),
     }
 }
 
@@ -203,6 +278,22 @@ mod tests {
                 run(std::iter::once(OsString::from(file))).unwrap(),
                 ERROR_INVALID_PARAMETER as i32
             );
+        }
+    }
+
+    #[test]
+    fn uac_denial_is_not_a_program_exiting_with_1223() {
+        let code = ERROR_CANCELLED as i32;
+        for (result, ran) in [
+            (Err(io::Error::from_raw_os_error(code)), false),
+            (Ok(code), true),
+        ] {
+            let receipt = Receipt::new().unwrap();
+            let [(_, id)] = receipt.environment();
+            let helper = open_receipt(&id).unwrap();
+            let status = report(&helper, result).unwrap();
+            drop(helper);
+            assert_eq!(receipt.confirmed_exit(Some(status)), ran.then_some(code));
         }
     }
 

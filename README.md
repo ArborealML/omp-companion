@@ -19,7 +19,8 @@ On Windows, confirming an administrator task requests UAC consent on the
 computer running the hub. Specify an absolute path to an existing `.exe`.
 Use the separate Windows window for input or to stop the elevated program;
 closing the Arbalest terminal does not stop an already elevated process.
-The hub itself stays unelevated. Only the exit status goes back to the agent.
+The hub itself stays unelevated. The agent receives only the program's exit
+status or a cancellation if you decline UAC or no exit could be confirmed.
 
 ## Original project goals
 

@@ -22,6 +22,9 @@ fn pinned_conpty_reaches_the_helper_and_refuses_a_missing_target() {
     let args = [elevation::FLAG, missing.to_str().unwrap()];
     let mut options = SpawnOptions::new(env!("CARGO_BIN_EXE_omp-hub"), &args, &cwd, 120, 24);
     options.shell_integration = ShellIntegration::Disabled;
+    let receipt = elevation::Receipt::new().unwrap();
+    let env = receipt.environment();
+    options.env = &env;
     let mut terminal = Terminal::spawn_in(options, Wake::Noop, &opened).unwrap();
     guard.check().unwrap();
     drop(guard);
@@ -30,8 +33,7 @@ fn pinned_conpty_reaches_the_helper_and_refuses_a_missing_target() {
         terminal.pump();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(
-        terminal.confirmed_exit_status(),
-        Some(ERROR_INVALID_PARAMETER as i32)
-    );
+    let status = terminal.confirmed_exit_status();
+    assert_eq!(status, Some(ERROR_INVALID_PARAMETER as i32));
+    assert_eq!(receipt.confirmed_exit(status), None);
 }
