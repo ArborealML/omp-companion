@@ -459,6 +459,7 @@ struct Pending {
     request: String,
     kind: Kind,
     scope: FileScope,
+    delivery: Option<String>,
     approval: Option<Approval>,
 }
 
@@ -2685,6 +2686,9 @@ impl Hub {
                 }) => {
                     self.terminal(peer, request, project, action);
                 }
+                Ok(Client::SendDraft { delivery, action }) => {
+                    self.send_draft(peer, delivery, *action);
+                }
                 Ok(Client::Draft {
                     request,
                     selected,
@@ -3085,6 +3089,11 @@ impl Hub {
                                 && matches!(&p.kind, Kind::Receipt { command: expected, .. } if *expected == command)
                         }) {
                             let pending = self.requests.remove(&request).unwrap();
+                            if matches!(status, ReceiptStatus::Settled | ReceiptStatus::Failed | ReceiptStatus::NotAdmitted)
+                                && !self.requests.values().any(|p| p.delivery.as_ref() == Some(&command))
+                            {
+                                self.settle_draft_delivery(id.clone(), command.clone(), status == ReceiptStatus::Settled);
+                            }
                             if let Some(client) = self.peers.get_mut(&pending.client)
                                 && pending.accepts(client)
                             {
@@ -3325,6 +3334,9 @@ impl Hub {
                                 None => {}
                             }
                             let pending = self.requests.remove(&request).unwrap();
+                            if let Some(command) = pending.delivery.as_ref() {
+                                self.settle_draft_delivery(id.clone(), command.clone(), error.is_none());
+                            }
                             if let Kind::Shutdown(marker) = &pending.kind {
                                 if error.is_none() {
                                     self.recovery.forget(&id);
@@ -3359,6 +3371,67 @@ impl Hub {
             .and_then(|owner| self.peers[owner].state.as_ref())
             .and_then(|state| state.decision.as_ref())
             .is_some_and(|decision| decision.wait.as_ref().unwrap_or(&decision.id) == alert)
+    }
+
+    fn send_draft(&mut self, client: PeerId, delivery: omp_core::drafts::Delivery, action: Client) {
+        // Only the commit frame may carry draft versions. Never pass arbitrary
+        // nested commands to route_input, which assumes dispatch already ran.
+        let (id, request) = match &action {
+            Client::Submit { id, request, .. }
+            | Client::UploadSubmit { id, request, .. }
+            | Client::Control {
+                id, request,
+                action: Control::Steer { .. } | Control::FollowUp { .. }
+                    | Control::SteerAttached { .. } | Control::FollowUpAttached { .. }
+                    | Control::Immediate { .. },
+                ..
+            } => (id, request),
+            _ => return,
+        };
+        let source = &self.peers[&client];
+        let selection = source.selection;
+        let target = self.file_scope(id).and_then(|scope| {
+            let identity = Uuid::try_parse(request).ok()?;
+            let journal = self.peers[&scope.owner].state.as_ref()?.receipts.as_ref()?;
+            (identity.get_version_num() == 4 && source.paired_authorized()
+                && source.selected.as_ref() == Some(id) && id.len() <= 512
+                && !self.requests.values().any(|p| p.client == client && p.request == *request))
+                .then(|| (scope, format!("{journal}:{identity}")))
+        });
+        let Some((scope, command)) = target else {
+            self.peers.get_mut(&client).unwrap().send(encode(&Server::Result {
+                id: id.clone(), request: request.clone(),
+                error: Some("Cannot confirm draft delivery. Reopen the chat with an updated CLI.".into()),
+            }));
+            return;
+        };
+        let (id, request) = (id.clone(), request.clone());
+        self.bind_draft_delivery(client, id.clone(), request.clone(), command.clone(), delivery, move |hub| {
+            // Binding can wait behind disk IO. Fence the original selection,
+            // owner and journal, then repeat normal revision and upload checks.
+            let current = hub.peers.get(&client).is_some_and(|p| {
+                p.selection == selection && p.paired_authorized() && p.selected.as_ref() == Some(&id)
+            }) && hub.file_scope(&id) == Some(scope)
+                && hub.peers[&scope.owner].state.as_ref().and_then(|s| s.receipts.as_deref())
+                    == command.split_once(':').map(|(journal, _)| journal);
+            if current && !hub.requests.values().any(|p| p.client == client && p.request == request) {
+                match action {
+                    Client::UploadSubmit { id, revision, request, text, mode } =>
+                        hub.upload_submit(client, id, revision, request, text, mode),
+                    _ => hub.route(client, action),
+                }
+                if let Some(pending) = hub.requests.values_mut().find(|p| p.client == client && p.request == request) {
+                    pending.delivery = Some(command);
+                    return;
+                }
+            } else if let Some(peer) = hub.peers.get_mut(&client) {
+                peer.send(encode(&Server::Result {
+                    id: id.clone(), request,
+                    error: Some("The chat changed before the message was sent.".into()),
+                }));
+            }
+            hub.settle_draft_delivery(id, command, false);
+        });
     }
 
     fn route(&mut self, client: PeerId, action: Client) {
@@ -3826,6 +3899,7 @@ impl Hub {
             request: original,
             kind,
             scope,
+            delivery: None,
             approval: None,
         };
         let reason = match &action {
@@ -4521,7 +4595,7 @@ mod tests {
     use super::*;
     use tokio::{sync::mpsc, task::LocalSet};
 
-    fn state() -> State {
+    pub(super) fn state() -> State {
         State {
             revision: "owner".into(),
             cloneable: false,

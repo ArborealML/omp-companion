@@ -69,6 +69,7 @@ pub(super) struct Manager {
      registry: Option<Arc<workspaces::Registry>>,
      pub(super) initial_idle: Option<Arc<IdleSettings>>,
      tuning: Option<Arc<tuning::Workspaces>>,
+     native_usage: Option<usage::NativeHost>,
     legacy: bool,
     #[cfg(test)]
     pub(super) settings_check: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -320,6 +321,7 @@ impl Manager {
         if let (Some(manager), Some(home)) = (&mut manager, home)
             && let Ok(user) = owner(&manager.profile)
         {
+            manager.native_usage = usage::NativeHost::open(manager, &home, user);
             manager.tuning = tuning::Workspaces::open(&home, user)
                 .ok()
                 .map(Arc::new);
@@ -432,6 +434,7 @@ impl Manager {
              registry,
              initial_idle: None,
              tuning: None,
+             native_usage: None,
              legacy,
              #[cfg(test)]
              settings_check: None,

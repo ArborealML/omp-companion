@@ -21,6 +21,7 @@ const RECENT_REQUESTS: usize = 32;
 
 pub(super) fn request_id(client: &Client) -> Option<&str> {
     match client {
+        Client::SendDraft { action, .. } => request_id(action),
         Client::Handoffs { request, .. } |
         Client::Editor { request, .. }
         | Client::Workspace { request, .. }

@@ -1,6 +1,6 @@
-//! Enrollment and private pairing have separate credentials and admission
-//! paths. The only join between them is a local administrative association.
+//! Verified enrollment for personal devices and opt-in private phone pairing.
 mod model;
+mod private;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -25,6 +25,7 @@ pub(super) struct Authority {
     pin: Option<String>,
     links: Projection,
     paused: bool,
+    private_offers: Rc<RefCell<private::Offers>>,
     #[cfg(target_os = "linux")]
     collaboration_cutoff: Arc<()>,
 }
@@ -64,6 +65,7 @@ impl Authority {
         };
         Self {
             slot, pin, links, paused: false,
+            private_offers: Rc::default(),
             #[cfg(target_os = "linux")]
             collaboration_cutoff: Arc::default(),
         }
@@ -144,6 +146,19 @@ impl Authority {
         Ok(())
     }
 
+    fn private_current(&self) -> bool {
+        match &self.slot {
+            Slot::Ready(store) => store.try_lock().is_ok_and(|store| store.current_witness()),
+            Slot::Blocked => false,
+            _ => true,
+        }
+    }
+
+    pub(super) fn associated_person(&self, legacy: &str) -> Option<&(String, String)> {
+        self.links.values().find(|link| !link.denied && link.legacy.as_deref() == Some(legacy))
+            .and_then(|link| link.owner.as_deref())
+    }
+
     pub(super) fn private(&self, legacy: &str) -> Option<bool> {
         self.links.values().find(|link| link.legacy.as_deref() == Some(legacy)).map(|link| link.denied)
     }
@@ -206,7 +221,7 @@ pub(super) async fn local_approve(registry: &RefCell<Devices>, attempt: String, 
 }
 
 pub(super) async fn associate(registry: &RefCell<Devices>, enrollment: String, legacy: String) -> Response {
-    if !registry.borrow().has_legacy(&legacy) { return denied(Refusal::Invalid); }
+    if !registry.borrow().can_associate(&legacy) { return denied(Refusal::Invalid); }
     process(registry, Operation::Associate { enrollment, legacy }).await
 }
 
@@ -350,10 +365,17 @@ where S: AsyncRead + AsyncWrite + Unpin {
                 Request::IdentifyPrivate { token } => {
                     let legacy = registry.borrow().authenticate_verified(token.as_bytes());
                     match legacy {
-                        Some((_, id, _)) => process(&registry, Operation::IdentifyPrivate(id)).await,
+                        Some((_, id, _)) => {
+                            let identity = registry.borrow().qr_identity(&id);
+                            match identity {
+                                Some(identity) => Response::Active { identity },
+                                None => process(&registry, Operation::IdentifyPrivate(id)).await,
+                            }
+                        }
                         None => denied(Refusal::Unauthorized),
                     }
                 }
+                request if private::handles(&request) => private::process(&registry, request).await,
                 request => process(&registry, Operation::Network(request)).await,
             }
         }

@@ -1,5 +1,5 @@
-//! Personal device enrollment on a verified hub channel. None of these
-//! messages can open a personal session or install a legacy pairing.
+//! Device enrollment on a verified hub channel. Personal and private links
+//! have separate purposes and issue different device credentials.
 use serde::{Deserialize, Serialize};
 
 pub const PATH: &str = "/v3/devices";
@@ -7,6 +7,7 @@ pub const VERSION: u16 = 1;
 pub const MAX_BYTES: usize = 64 * 1024;
 pub const CAPABILITY: &str = "personal_link";
 pub const TOKEN_PREFIX: &str = "omplink";
+pub const PRIVATE_TOKEN_PREFIX: &str = "ompdevice";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +44,7 @@ pub enum Request {
     InspectOffer { token: String, offer: String },
     Join { code: String, purpose: Purpose, label: String, temporary: bool },
     Approve { token: String, offer: String, attempt: String, phrase: String },
+    ApprovePrivate { token: String, offer: String, attempt: String, phrase: String, shell: bool },
     CancelOffer { token: String, offer: String },
     Status { attempt: String, proof: String },
     CancelAttempt { attempt: String, proof: String },
@@ -50,7 +52,10 @@ pub enum Request {
     Activate { attempt: String, proof: String, token: String },
     Identify { token: String },
     IdentifyPrivate { token: String },
+    IdentifyPrivateLink { token: String },
     List { token: String },
+    ListPrivate { token: String },
+    RevokePrivate { token: String, enrollment: String },
     Revoke { token: String, enrollment: String },
     MakeTemporary { token: String },
     Disconnect { token: String },
@@ -67,6 +72,8 @@ pub enum Response {
     Credential { token: String },
     Active { identity: Identity },
     Devices { devices: Vec<Device> },
+    PrivateIdentity { identity: Identity, shell: bool },
+    PrivateDevices { devices: Vec<PrivateDevice> },
     Done,
     Denied { reason: Refusal },
 }
@@ -90,6 +97,14 @@ pub struct Device {
     pub label: String,
     pub temporary: bool,
     pub private: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateDevice {
+    pub id: String,
+    pub label: String,
+    pub shell: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -118,6 +133,20 @@ pub enum Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_approval_wire_requires_an_explicit_shell_choice() {
+        let approval = r#"{"type":"approve_private","token":"fixture","offer":"offer-id","attempt":"attempt-id","phrase":"abcd 0123 ef45","shell":false}"#;
+        assert!(matches!(serde_json::from_str::<Request>(approval).unwrap(),
+            Request::ApprovePrivate { shell: false, .. }));
+        for invalid in [
+            approval.replace(",\"shell\":false", ""),
+            approval.replace("approve_private", "approve"),
+            approval.replace("\"shell\":false", "\"shell\":\"false\""),
+        ] {
+            assert!(serde_json::from_str::<Request>(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn link_wire_fixture_requires_version_capability_purpose_and_exact_fields() {

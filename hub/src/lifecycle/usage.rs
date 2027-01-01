@@ -1,33 +1,67 @@
 use std::{env, process::Stdio, time::Duration};
 
-use omp_core::usage::{Billing, Limit, Report, Snapshot};
+use omp_core::usage::{Billing, DISPLAY_ONLY, Limit, Report, Snapshot, State};
 use serde_json::Value;
-use tokio::{io::AsyncReadExt, time::{self, timeout}};
+use tokio::{io::AsyncReadExt, process::Command, time::{self, timeout}};
 
 use super::{Manager, still_available};
+
+mod native;
+pub(super) use native::NativeHost;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_OUTPUT: usize = 2 * 1024 * 1024;
+const MAX_DIAGNOSTIC: u64 = 8 * 1024;
 const MAX_REPORTS: usize = 128;
 const MAX_LIMITS: usize = 1024;
 const MAX_NUMBER: u64 = (1 << 53) - 1;
 const CODEX: &str = "openai-codex";
-const DISPLAY_ONLY: &str = ":display-only";
 
 impl Manager {
     pub(crate) fn same_usage_profile(&self, other: &Self) -> bool {
-        self.profile == other.profile && self.profile_identity == other.profile_identity && self.omp == other.omp
+        self.profile == other.profile && self.profile_identity == other.profile_identity
+            && self.omp == other.omp && self.native_usage == other.native_usage
     }
 
     pub(crate) fn usage_profile_available(&self) -> bool {
         still_available(&self.profile, self.profile_identity)
     }
 
+    pub(crate) fn native_usage_available(&self) -> bool {
+        self.native_usage.as_ref().is_some_and(NativeHost::available)
+    }
+
     pub(crate) async fn read_usage(&self, authorized: impl Fn() -> bool) -> Option<Snapshot> {
-        if !self.usage_profile_available() || !authorized() {
-            return None;
+        let available = || authorized() && self.usage_profile_available();
+        if !available() { return None; }
+        let (omp, native) = tokio::join!(
+            self.redacted_usage(&available),
+            async {
+                match &self.native_usage {
+                    Some(host) => Some(host.read(self, &available).await),
+                    None => None,
+                }
+            }
+        );
+        if !available() { return None; }
+        let Some(mut native) = native else { return omp; };
+        if !self.native_usage_available() {
+            // The native command may finish before OMP. Recheck its account
+            // home before publishing anything from the completed probe.
+            native.limits.clear();
+            native.fetched_at = 0;
+            native.state = State::Unavailable;
         }
+        let mut snapshot = omp.unwrap_or_else(|| Snapshot { omp_unavailable: true, ..Snapshot::default() });
+        // The native account is not an OMP credential pool. In particular, a
+        // missing extension report must not appear as a second native account.
+        snapshot.reports.retain(|report| report.provider != native.provider);
+        snapshot.reports.push(native);
+        Some(snapshot)
+    }
+
+    async fn redacted_usage(&self, available: &impl Fn() -> bool) -> Option<Snapshot> {
         let mut command = self.cli_command();
         command
             .args(["usage", "--json", "--redact", "--no-extensions"])
@@ -46,50 +80,63 @@ impl Manager {
             .env("XDG_DATA_HOME", &self.profile)
             .env("XDG_STATE_HOME", &self.profile)
             .env("XDG_CACHE_HOME", &self.profile)
-            .env("OMP_SKIP_SETUP", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        for name in ["PATH", "TMPDIR", "TMP", "TEMP", "SystemRoot", "WINDIR"] {
-            if let Some(value) = env::var_os(name) {
-                command.env(name, value);
-            }
-        }
-        let mut child = command.spawn().ok()?;
-        let stdout = child.stdout.take()?;
-        let exchange = async {
+            .env("OMP_SKIP_SETUP", "1");
+        if let Some(path) = env::var_os("PATH") { command.env("PATH", path); }
+        let output = probe(command, false, available).await?;
+        output.success.then(|| project(&output.stdout)).flatten()
+    }
+}
+
+struct ProbeOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn probe(mut command: Command, diagnostics: bool, available: &impl Fn() -> bool) -> Option<ProbeOutput> {
+    if !available() { return None; }
+    for name in ["TMPDIR", "TMP", "TEMP", "SystemRoot", "WINDIR"] {
+        if let Some(value) = env::var_os(name) { command.env(name, value); }
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if diagnostics { Stdio::piped() } else { Stdio::null() })
+        .kill_on_drop(true)
+        .spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take();
+    let exchange = async {
+        let output = async {
             let mut output = Vec::new();
             stdout.take((MAX_OUTPUT + 1) as u64).read_to_end(&mut output).await.ok()?;
-            if output.len() > MAX_OUTPUT || !child.wait().await.ok()?.success() {
-                return None;
+            (output.len() <= MAX_OUTPUT).then_some(output)
+        };
+        let diagnostic = async {
+            let mut bytes = Vec::new();
+            if let Some(stderr) = stderr {
+                stderr.take(MAX_DIAGNOSTIC).read_to_end(&mut bytes).await.ok()?;
             }
-            Some(output)
+            Some(bytes)
         };
-        // The job is shared: keep it running when a different waiter is still
-        // authorized, but stop it when the last waiter disconnects or is revoked.
-        let cancelled = async {
-            loop {
-                time::sleep(Duration::from_millis(100)).await;
-                if !authorized() {
-                    break;
-                }
-            }
-        };
-        let output = tokio::select! {
-            biased;
-            _ = cancelled => None,
-            result = timeout(PROBE_TIMEOUT, exchange) => result.ok().flatten(),
-        };
-        let Some(output) = output else {
-            let _ = timeout(REAP_TIMEOUT, child.kill()).await;
-            return None;
-        };
-        if !authorized() || !self.usage_profile_available() {
-            return None;
-        }
-        project(&output)
-    }
+        let (stdout, stderr) = tokio::try_join!(
+            async { output.await.ok_or(()) },
+            async { diagnostic.await.ok_or(()) },
+        ).ok()?;
+        Some(ProbeOutput { success: child.wait().await.ok()?.success(), stdout, stderr })
+    };
+    // Both probes belong to the flight, not to the first caller. Keep them
+    // running only while at least one waiter and the managed profile are valid.
+    let cancelled = async {
+        while available() { time::sleep(Duration::from_millis(100)).await; }
+    };
+    let output = tokio::select! {
+        biased;
+        _ = cancelled => None,
+        result = timeout(PROBE_TIMEOUT, exchange) => result.ok().flatten(),
+    };
+    if output.is_none() { let _ = timeout(REAP_TIMEOUT, child.kill()).await; }
+    output.filter(|_| available())
 }
 
 fn identifier(value: &Value) -> Option<&str> {
@@ -99,19 +146,30 @@ fn identifier(value: &Value) -> Option<&str> {
     })
 }
 
-fn label(value: &Value) -> Option<&str> {
-    value.as_str().map(str::trim).filter(|text| {
-        text.len() <= 80 && text.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            && text.bytes().all(|b| b.is_ascii_alphanumeric() || b" -_().+%".contains(&b))
-    })
-}
-
 fn millis(value: &Value) -> Option<u64> {
     value.as_u64().filter(|ms| (1..=MAX_NUMBER).contains(ms))
 }
 
 fn number(value: &Value) -> Option<f64> {
     value.as_f64().filter(|&n| (0.0..=MAX_NUMBER as f64).contains(&n))
+}
+
+fn used_percent(fraction: f64) -> u16 {
+    let percent = (fraction * 100.0).round().min(u16::MAX.into()) as u16;
+    if fraction < 1.0 { percent.min(99) } else { percent }
+}
+
+fn state_hint(row: &Value) -> State {
+    match row["status"].as_str() {
+        _ if row["disabled"] == true => State::Disabled,
+        _ if row["stale"] == true => State::Stale,
+        Some("exhausted") => State::Exhausted,
+        Some("disabled") => State::Disabled,
+        Some("stale") => State::Stale,
+        Some("disconnected") => State::Disconnected,
+        Some("unavailable") => State::Unavailable,
+        _ => State::Available,
+    }
 }
 
 fn billing_hint(row: &Value) -> Option<Billing> {
@@ -149,6 +207,14 @@ fn numeric_amount(used: Option<f64>, cap: Option<f64>, remaining: Option<f64>, u
 
 fn window_name(row: &Value) -> Option<String> {
     let id = row["window"]["id"].as_str().or_else(|| row["scope"]["windowId"].as_str())?;
+    match id {
+        "weekly" => return Some("Weekly".into()),
+        "monthly" => return Some("Monthly".into()),
+        "daily" => return Some("Daily".into()),
+        "interval" => return Some("Interval".into()),
+        "retry-after" => return Some("Retry window".into()),
+        _ => (),
+    }
     let (count, unit) = id.split_at_checked(id.bytes().take_while(u8::is_ascii_digit).count())?;
     let count = count.parse::<u32>().ok().filter(|n| (1..=10_000).contains(n))?;
     let unit = match unit {
@@ -191,19 +257,23 @@ fn claude_scope(row: &Value) -> Option<(String, Option<String>)> {
 }
 
 fn safe_title<'a>(row: &'a Value, provider: &str) -> Option<&'a str> {
-    match provider {
-        // These providers can build the title from a plan, product or meter
-        // name in an upstream payload. Use only known public titles or a window.
-        "kimi-code" | "kimi-code-global" => None,
-        "kiro" if limit_id(row) == "kiro:credits" => Some("Kiro credits"),
-        "xai-oauth" if limit_id(row).starts_with("xai-oauth:product:") => {
-            Some(match row["label"].as_str() {
-                Some("Grok Build (Weekly)") => "Grok Build (Weekly)",
-                Some("API (Weekly)") => "API (Weekly)",
-                _ => "Weekly product quota",
-            })
-        }
-        _ => label(&row["label"]),
+    if provider == "kiro" && limit_id(row) == "kiro:credits" { return Some("Kiro credits"); }
+    let label = row["label"].as_str()?;
+    // OMP redacts identity fields, not provider-generated labels. Unrecognized
+    // labels can contain customer plan, product or meter names; show the
+    // normalized window instead of passing through free text.
+    match label {
+        "5 Hour" | "Five hours" => Some("5 Hours"),
+        "7 Day" | "7 Days" => Some("Weekly"),
+        "Weekly" | "Monthly" | "Daily" | "Interval" | "Usage window" | "Monthly allowance"
+        | "Premium Requests" | "AI Credits" | "Credit balance" | "Extra usage balance"
+        | "Cursor Models" | "Other Models" | "Personal Usage" | "On-Demand Usage"
+        | "Other Models (prepaid credit)" | "Prompt Credits" | "Flow Credits" | "Flex Credits"
+        | "Synthetic Credits" | "Overage credits" | "Daily Quota" | "ClinePass"
+        | "Grok Build (Weekly)" | "API (Weekly)" | "Concurrency"
+        | "Requests (rolling 5h)" | "Requests (soft cap)" | "Requests (burst ceiling)" => Some(label),
+        _ if provider == "xai-oauth" && limit_id(row).starts_with("xai-oauth:product:") => Some("Weekly product quota"),
+        _ => None,
     }
 }
 
@@ -238,7 +308,9 @@ fn project_limit(row: &Value, provider: &str, plan_windows: bool) -> Option<Limi
     let fraction = number(&amount["usedFraction"])
         .or_else(|| used.zip(cap.filter(|cap| *cap > 0.0)).map(|(used, cap)| used / cap))
         .or_else(|| used.filter(|_| amount["unit"] == "percent").map(|used| used / 100.0))
-        .or_else(|| number(&amount["remainingFraction"]).filter(|n| *n <= 1.0).map(|remaining| 1.0 - remaining));
+        .or_else(|| number(&amount["remainingFraction"]).filter(|n| *n <= 1.0).map(|remaining| 1.0 - remaining))
+        .or_else(|| remaining.zip(cap.filter(|cap| *cap > 0.0)).map(|(left, cap)| (1.0 - left / cap).max(0.0)))
+        .or_else(|| (amount["unit"] == "percent").then_some(remaining).flatten().map(|left| (1.0 - left / 100.0).max(0.0)));
     let billing = billing_hint(row).or_else(|| billing_hint(amount)).unwrap_or_else(|| {
         // Copilot represents an explicit unlimited quota by this exact marker.
         // Do not return the note or try to interpret arbitrary prose.
@@ -250,8 +322,12 @@ fn project_limit(row: &Value, provider: &str, plan_windows: bool) -> Option<Limi
             Billing::Unknown
         }
     });
-    let percent = fraction.filter(|_| billing != Billing::Unlimited)
-        .map(|fraction| (fraction * 100.0).round().min(u16::MAX.into()) as u16);
+    let state = state_hint(row);
+    let percent = match state {
+        State::Exhausted => Some(100),
+        State::Available | State::Stale if billing != Billing::Unlimited => fraction.map(used_percent),
+        _ => None,
+    };
     let (label, model) = if provider == CODEX {
         codex_scope(row, plan_windows)
     } else if let Some(scoped) = (provider == "anthropic").then(|| claude_scope(row)).flatten() {
@@ -269,9 +345,11 @@ fn project_limit(row: &Value, provider: &str, plan_windows: bool) -> Option<Limi
         label,
         model,
         percent,
-        resets_at: millis(&row["window"]["resetsAt"]),
-        amount: numeric_amount(used, cap, remaining, &amount["unit"]),
+        resets_at: (state != State::Disabled).then(|| millis(&row["window"]["resetsAt"])).flatten(),
+        amount: matches!(state, State::Available | State::Exhausted | State::Stale)
+            .then(|| numeric_amount(used, cap, remaining, &amount["unit"])).flatten(),
         billing,
+        state,
     })
 }
 
@@ -297,6 +375,10 @@ fn project_report(row: &Value) -> Option<Report> {
     Some(Report {
         provider: provider.into(),
         fetched_at: millis(&row["fetchedAt"]).unwrap_or_default(),
+        state: match state_hint(row) {
+            State::Available if limits.is_empty() && billing == Billing::Unknown => State::Missing,
+            state => state,
+        },
         limits,
         billing,
     })
@@ -304,24 +386,31 @@ fn project_report(row: &Value) -> Option<Report> {
 
 fn project(data: &[u8]) -> Option<Snapshot> {
     let payload: Value = serde_json::from_slice(data).ok()?;
-    let generated_at = millis(&payload["generatedAt"]).unwrap_or_default();
     let reports = payload["reports"].as_array()?;
-    let missing = payload["accountsWithoutUsage"].as_array().map_or(&[][..], Vec::as_slice);
+    let unavailable = [
+        ("accountsWithoutUsage", State::Missing),
+        ("disabledCredentials", State::Disabled),
+        ("orgPolicyRejectedAccounts", State::Restricted),
+    ].map(|(field, state)| (payload[field].as_array().map_or(&[][..], Vec::as_slice), state));
     let limit_count = reports.iter().map(|row| row["limits"].as_array().map_or(0, Vec::len)).sum::<usize>();
-    if reports.len() + missing.len() > MAX_REPORTS || limit_count > MAX_LIMITS {
+    if reports.len() + unavailable.iter().map(|(rows, _)| rows.len()).sum::<usize>() > MAX_REPORTS
+        || limit_count > MAX_LIMITS
+    {
         // Do not silently present a partial picture of the account pool.
         return None;
     }
-    // Only the provider name survives from an account that has no report.
+    // Only the provider name and the reason category survive from an
+    // account that has no report.
     let reports = reports.iter().filter_map(project_report)
-        .chain(missing.iter().filter_map(|row| Some(Report {
+        .chain(unavailable.into_iter().flat_map(|(rows, state)| rows.iter().filter_map(move |row| Some(Report {
             provider: identifier(&row["provider"])?.into(),
-            fetched_at: generated_at,
+            fetched_at: 0,
             limits: Vec::new(),
             billing: Billing::Unknown,
-        })))
+            state,
+        }))))
         .collect();
-    Some(Snapshot { reports })
+    Some(Snapshot { reports, ..Snapshot::default() })
 }
 
 #[cfg(test)]

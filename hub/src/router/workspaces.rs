@@ -47,6 +47,7 @@ impl Peer {
             settings: u8::from(can_manage),
             idle: can_manage,
             workbench: can_manage && self.device.is_some(),
+            draft_delivery: can_manage && self.device.is_some(),
             shell: can_manage && self.device.as_ref().is_some_and(|(id, _)| {
                 grants.is_some_and(|current| current.has_changed().is_ok() && current.borrow().contains_key(id))
             }),

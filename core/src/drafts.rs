@@ -23,6 +23,13 @@ pub struct Version {
     pub content: Content,
 }
 
+/// Exact versions of the local draft consumed by one native composer command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delivery {
+    pub selected: String,
+    pub versions: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Action {
@@ -57,6 +64,10 @@ pub enum Action {
 pub enum Event {
     State {
         versions: Vec<Version>,
+    },
+    // Sent only to the original paired device, before its reply to Read.
+    Deliveries {
+        commands: Vec<String>,
     },
     Offset {
         id: String,

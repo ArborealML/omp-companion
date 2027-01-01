@@ -24,20 +24,21 @@ fn usage_projects_only_public_fields() {
                 "window": {"resetsAt": resets_at, "id": "window-private", "resetLabel": "reset-private"},
                 "notes": ["limit-note-private"], "modelUsages": [{"modelId": "breakdown-private"}],
             }, {
-                "label": "user@private.test", "scope": {"modelId": "token\nprivate"},
+                "label": "Account private name", "scope": {"modelId": "token\nprivate"},
                 "amount": {"used": 5, "unit": "unknown-private"},
                 "window": {"label": "fallback@private.test", "resetsAt": -1},
             }],
         }],
         "accountsWithoutUsage": [{"provider": "example", "email": "unreported-private", "policy": { "state": "policy-private" }}],
-        "disabledCredentials": [{ "provider": "disabled-private" }],
-        "orgPolicyRejectedAccounts": [{ "provider": "rejected-private" }],
+        "disabledCredentials": [{ "provider": "example", "cause": "disabled-private" }],
+        "orgPolicyRejectedAccounts": [{ "provider": "example", "email": "rejected-private" }],
         "capacity": { "value": "capacity-private" },
     }));
     assert_eq!(snap.reports[0].fetched_at, fetched_at);
     assert_eq!(snap.reports[0].limits[0], Limit {
         label: "Usage window".into(), model: Some("actual-model".into()), percent: Some(50),
         resets_at: Some(resets_at), amount: Some("1 / 2 requests".into()), billing: Billing::Unknown,
+        state: State::Available,
     });
     let unsafe_limit = &snap.reports[0].limits[1];
     assert_eq!(unsafe_limit.label, "Usage limit");
@@ -45,8 +46,11 @@ fn usage_projects_only_public_fields() {
     assert_eq!(unsafe_limit.resets_at, None);
     assert_eq!(unsafe_limit.amount, None);
     assert_eq!(snap.reports[1], Report {
-        provider: "example".into(), fetched_at: fetched_at + 1000, limits: vec![], billing: Billing::Unknown,
+        provider: "example".into(), fetched_at: 0, limits: vec![], billing: Billing::Unknown,
+        state: State::Missing,
     });
+    assert_eq!(snap.reports[2].state, State::Disabled);
+    assert_eq!(snap.reports[3].state, State::Restricted);
     assert!(!serde_json::to_string(&snap).unwrap().contains("private"));
 }
 
@@ -124,6 +128,23 @@ fn usage_keeps_provider_model_counters_separate() {
         [None, Some(":tier:fable"), Some(DISPLAY_ONLY), Some(DISPLAY_ONLY)]);
     assert_eq!(snap.reports[4].billing, Billing::Metered);
     assert!(!serde_json::to_string(&snap).unwrap().contains("private"));
+}
+
+#[test]
+fn usage_respects_explicit_exhaustion_and_does_not_round_nonzero_allowance_to_zero() {
+    let snap = snapshot(json!({"reports":[{"provider":"example", "limits":[
+        {"status":"exhausted", "amount":{"remainingFraction":0.9}},
+        {"amount":{"remainingFraction":0.001}},
+        {"amount":{"remaining":4, "limit":10, "unit":"credits"}},
+        {"amount":{"remaining":50, "unit":"percent"}},
+        {"status":"disabled", "amount":{"remainingFraction":0.2}, "window":{"resetsAt":500}},
+        {"status":"stale", "amount":{"remainingFraction":0.9}},
+    ]}]}));
+    let limits = &snap.reports[0].limits;
+    assert_eq!(limits.iter().map(Limit::remaining).collect::<Vec<_>>(),
+        [Some(0), Some(1), Some(40), Some(50), None, None]);
+    assert_eq!(limits[4].resets_at, None);
+    assert_eq!(limits[5].state, State::Stale);
 }
 
 #[test]

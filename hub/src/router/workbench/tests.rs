@@ -477,6 +477,78 @@ fn save_draft(id: &str, replaces: Vec<String>, text: &str, files: Vec<File>) -> 
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn sent_version_retires_after_client_loss_even_when_only_a_receipt_survives() {
+    use crate::router::{state_frame, tests::state};
+    use omp_core::{drafts::Delivery, protocol::ReceiptStatus};
+    use uuid::Uuid;
+
+    LocalSet::new().run_until(async {
+        for lose_owner in [false, true] {
+            let f = Fixture::new();
+            let mut client = f.device("a");
+            let home = f.read(&mut client).await;
+            f.send(&client, "open", Some(&home), edit(vec![open(DRAFT_TAB)]));
+            let home = client.snapshot("open").await;
+            f.send(&client, "enable", Some(&home), Action::Drafts { enabled: true });
+            let bench = client.snapshot("enable").await.selected;
+            let version = Uuid::new_v4().to_string();
+            f.draft(&client, "save", &bench, DRAFT_TAB, save_draft(&version, vec![], "once", vec![]));
+            assert!(matches!(client.draft("save", &bench, DRAFT_TAB).await, DraftEvent::State { .. }));
+            let mut owner = f.socket(Role::Bridge, false, None);
+            let mut session = state();
+            session.session.id = DRAFT_TAB.into();
+            session.session.project = f.workspace.join(DRAFT_TAB).to_str().unwrap().into();
+            let journal = Uuid::new_v4();
+            session.receipts = Some(journal.to_string());
+            assert!(f.hub.borrow_mut().receive(owner.peer, &state_frame(&session)));
+            f.hub.borrow_mut().open(client.peer, DRAFT_TAB.into(), false);
+            let input = Uuid::new_v4().to_string();
+            let command = format!("{journal}:{input}");
+            let send = Client::SendDraft {
+                delivery: Delivery { selected: bench.clone(), versions: vec![version] },
+                action: Box::new(Client::Submit {
+                    id: DRAFT_TAB.into(), revision: session.revision.clone(), request: input,
+                    text: "once".into(), images: vec![], files: vec![],
+                }),
+            };
+            assert!(f.hub.borrow_mut().receive(client.peer, &serde_json::to_string(&send).unwrap()));
+            let routed = owner.message(|v| v["type"] == "submit").await;
+            assert_eq!(routed["command"], command);
+            f.hub.borrow_mut().leave(client.peer);
+            if lose_owner {
+                f.hub.borrow_mut().leave(owner.peer);
+                owner = f.socket(Role::Bridge, false, None);
+                assert!(f.hub.borrow_mut().receive(owner.peer, &state_frame(&session)));
+            } else {
+                assert!(f.hub.borrow_mut().receive(owner.peer, &encode(&Server::Result {
+                    id: DRAFT_TAB.into(), request: routed["request"].as_str().unwrap().into(), error: None,
+                })));
+            }
+            let mut reopened = f.device("a");
+            f.read(&mut reopened).await;
+            f.draft(&reopened, "restore", &bench, DRAFT_TAB, DraftAction::Read);
+            if lose_owner {
+                assert_eq!(reopened.draft("restore", &bench, DRAFT_TAB).await,
+                    DraftEvent::Deliveries { commands: vec![command.clone()] });
+                assert!(matches!(reopened.draft("restore", &bench, DRAFT_TAB).await,
+                    DraftEvent::State { versions } if versions.len() == 1));
+                f.hub.borrow_mut().open(reopened.peer, DRAFT_TAB.into(), false);
+                let query = Client::Receipt { id: DRAFT_TAB.into(), request: "check".into(), command: command.clone() };
+                assert!(f.hub.borrow_mut().receive(reopened.peer, &serde_json::to_string(&query).unwrap()));
+                let checked = owner.message(|v| v["type"] == "receipt").await;
+                assert_eq!(checked["command"], command);
+                assert!(f.hub.borrow_mut().receive(owner.peer, &encode(&Server::Receipt {
+                    id: DRAFT_TAB.into(), request: checked["request"].as_str().unwrap().into(),
+                    command, status: ReceiptStatus::Settled,
+                })));
+            }
+            assert_eq!(reopened.draft(if lose_owner { "" } else { "restore" }, &bench, DRAFT_TAB).await,
+                DraftEvent::State { versions: vec![] });
+        }
+    }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn draft_preference_is_revision_checked_and_not_copied_to_a_duplicate_bench() {
     LocalSet::new()
         .run_until(async {

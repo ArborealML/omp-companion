@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io, time::Duration};
+use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
 use omp_core::enrollment::{Attempt, Device, Identity, Purpose, Refusal, Request, Response, TOKEN_PREFIX};
 use ring::{digest, rand::{SecureRandom, SystemRandom}};
@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-const OFFER_LIFETIME: i64 = 600;
+pub(super) const OFFER_LIFETIME: i64 = 600;
 const TEMPORARY_LIFETIME: i64 = 3600;
-const MAX_OFFERS: usize = 32;
-const MAX_ATTEMPTS: usize = 8;
+pub(super) const MAX_OFFERS: usize = 32;
+pub(super) const MAX_ATTEMPTS: usize = 8;
 const MAX_DEVICES: usize = 256;
 pub(super) const GUESS_WINDOW: Duration = Duration::from_secs(60);
 pub(super) const MAX_GUESSES: usize = 12;
@@ -115,6 +115,7 @@ pub(super) struct Link {
     pub legacy: Option<String>,
     pub denied: bool,
     pub repair: bool,
+    pub owner: Option<Arc<(String, String)>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -134,7 +135,7 @@ impl Enrollment {
     }
 }
 
-fn sha(value: &str) -> Digest {
+pub(super) fn sha(value: &str) -> Digest {
     digest::digest(&digest::SHA256, value.as_bytes()).as_ref().try_into().expect("SHA-256 length")
 }
 
@@ -147,15 +148,15 @@ fn random_hex<const N: usize>() -> io::Result<String> {
     Ok(text)
 }
 
-fn secret<const N: usize>() -> Result<String, Refusal> {
+pub(super) fn secret<const N: usize>() -> Result<String, Refusal> {
     random_hex::<N>().map_err(|_| Refusal::Unavailable)
 }
 
-fn token_shape(token: &str, prefix: &str) -> bool {
+pub(super) fn token_shape(token: &str, prefix: &str) -> bool {
     token.strip_prefix(prefix).is_some_and(|rest| rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-fn uuid() -> String { Uuid::new_v4().to_string() }
+pub(super) fn uuid() -> String { Uuid::new_v4().to_string() }
 
 pub(super) fn clean_label(value: &str) -> Result<&str, Refusal> {
     let value = value.trim();
@@ -166,7 +167,7 @@ pub(super) fn clean_label(value: &str) -> Result<&str, Refusal> {
     }
 }
 
-fn offer_code(input: &str) -> Option<String> {
+pub(super) fn offer_code(input: &str) -> Option<String> {
     let mut code = String::with_capacity(12);
     if input.len() > 32 { return None; }
     for byte in input.bytes() {
@@ -181,9 +182,11 @@ fn offer_code(input: &str) -> Option<String> {
 
 impl State {
     pub(super) fn projection(&self) -> BTreeMap<String, Link> {
+        let owner = self.owner.as_ref().map(|person| Arc::new((person.id.clone(), person.name.clone())));
         self.enrollments.iter().filter(|(_, device)| device.active).map(|(id, device)| (id.clone(), Link {
             legacy: device.legacy.clone(), denied: device.denied.is_some(),
             repair: device.denied.is_some() && device.legacy.is_some() && !device.legacy_removed,
+            owner: owner.as_ref().filter(|person| person.0 == device.person).cloned(),
         })).collect()
     }
 
@@ -553,7 +556,8 @@ impl State {
                     let (id, device) = self.authenticate(&token, now)?;
                     return Ok(Change::read(self.identity(id, device)?));
                 }
-                Request::IdentifyPrivate { .. } => return Err(Refusal::WrongPurpose),
+                Request::IdentifyPrivate { .. } | Request::IdentifyPrivateLink { .. } | Request::ApprovePrivate { .. }
+                | Request::ListPrivate { .. } | Request::RevokePrivate { .. } => return Err(Refusal::WrongPurpose),
                 Request::List { token } => {
                     let (_, actor) = self.manager(&token, now)?;
                     return self.list(&actor.person, now);

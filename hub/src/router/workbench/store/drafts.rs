@@ -31,6 +31,7 @@ pub(in crate::router::workbench) struct AppliedDraft {
     pub event: Event,
     pub changed: bool,
     pub expired: ExpiredDrafts,
+    pub deliveries: Vec<String>,
 }
 
 pub(in crate::router::workbench) fn draft_request_size(
@@ -45,6 +46,24 @@ pub(in crate::router::workbench) fn draft_request_size(
         && data.len() > UPLOAD_CHUNK.div_ceil(3) * 4
     {
         return Err(BAD_CHUNK.into());
+    }
+    Ok(())
+}
+
+pub(in crate::router::workbench) fn draft_delivery_size(
+    selected: &str,
+    session: &str,
+    versions: &[String],
+) -> Result<(), String> {
+    if !valid_id(selected) || !valid_id(session) {
+        return Err(NO_ACCESS.into());
+    }
+    // A composer has at most one acknowledged base and one in-flight successor.
+    if !(1..=2).contains(&versions.len()) {
+        return Err(BAD_ID.into());
+    }
+    for id in versions {
+        version_id(id)?;
     }
     Ok(())
 }
@@ -82,7 +101,19 @@ pub(super) fn create_draft_tables(db: &Connection) -> Result<(), String> {
             blob INTEGER NOT NULL REFERENCES draft_blobs(blob) ON DELETE CASCADE,
             PRIMARY KEY(head, blob)
         ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS draft_refs_by_blob ON draft_refs(blob);",
+        CREATE INDEX IF NOT EXISTS draft_refs_by_blob ON draft_refs(blob);
+        CREATE TABLE IF NOT EXISTS draft_deliveries (
+            command TEXT PRIMARY KEY NOT NULL,
+            bench TEXT NOT NULL REFERENCES benches(id) ON DELETE CASCADE,
+            session TEXT NOT NULL, device TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS draft_deliveries_device
+            ON draft_deliveries(bench, session, device);
+        CREATE TABLE IF NOT EXISTS draft_delivery_versions (
+            command TEXT NOT NULL REFERENCES draft_deliveries(command) ON DELETE CASCADE,
+            id BLOB NOT NULL,
+            PRIMARY KEY(command, id)
+        ) WITHOUT ROWID;",
     ))
 }
 
@@ -113,21 +144,18 @@ impl Store {
         let tx = sql(self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let opted_in: bool = sql(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM devices d JOIN members m
-                ON m.device=d.id AND m.bench=d.selected
-                WHERE d.id=?1 AND d.selected=?2 AND m.drafts=1)",
-            params![actor.id, selected],
-            |row| row.get(0),
-        ))?;
-        if !opted_in
-            || !load_layout(&tx, selected)?
-                .tabs
-                .iter()
-                .any(|id| id == session)
-        {
-            return Err(NO_ACCESS.into());
-        }
+        allow_drafts(&tx, actor, selected, session)?;
+        let deliveries = if matches!(action, Action::Read) {
+            let mut query = sql(tx.prepare(
+                "SELECT command FROM draft_deliveries
+                 WHERE bench=?1 AND session=?2 AND device=?3 ORDER BY command",
+            ))?;
+            let commands =
+                sql(query.query_map(params![selected, session, actor.id], |row| row.get(0)))?;
+            sql(commands.collect::<rusqlite::Result<_>>())?
+        } else {
+            Vec::new()
+        };
         let expired = expire(&tx, now)?;
         let draft = Draft {
             db: &tx,
@@ -150,7 +178,7 @@ impl Store {
                 (state(&tx, selected, session)?, changed)
             }
             Action::Clear { versions } => {
-                let changed = draft.remove_heads(versions)?;
+                let changed = draft.remove_heads(versions, true)?;
                 (state(&tx, selected, session)?, changed)
             }
         };
@@ -162,7 +190,90 @@ impl Store {
             event,
             changed,
             expired,
+            deliveries,
         })
+    }
+
+    pub(in crate::router::workbench) fn bind_draft_delivery(
+        &mut self,
+        actor: &Device,
+        selected: &str,
+        session: &str,
+        command: &str,
+        versions: &[String],
+        allowed: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        if !allowed() {
+            return Err(DENIED.into());
+        }
+        let tx = sql(self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
+        allow_drafts(&tx, actor, selected, session)?;
+        let inserted = sql(tx.execute(
+            "INSERT INTO draft_deliveries(command,bench,session,device) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(command) DO NOTHING",
+            params![command, selected, session, actor.id],
+        ))?;
+        if inserted == 0 {
+            return Err("This message is already awaiting delivery confirmation.".into());
+        }
+        {
+            let mut insert = sql(tx.prepare(
+                "INSERT INTO draft_delivery_versions(command,id) VALUES(?1,?2)
+                    ON CONFLICT(command,id) DO NOTHING",
+            ))?;
+            for id in versions {
+                sql(insert.execute(params![command, version_id(id)?.as_bytes().as_slice()]))?;
+            }
+        }
+        if !allowed() {
+            return Err(DENIED.into());
+        }
+        sql(tx.commit())?;
+        Ok(())
+    }
+
+    // Native command outcomes are authoritative even if the sender disconnected or opted out.
+    pub(in crate::router::workbench) fn settle_draft_delivery(
+        &mut self,
+        session: &str,
+        command: &str,
+        succeeded: bool,
+    ) -> Result<Option<String>, String> {
+        let tx = sql(self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let Some(bench) = sql(tx
+            .query_row(
+                "SELECT bench FROM draft_deliveries WHERE command=?1 AND session=?2",
+                params![command, session],
+                |row| row.get::<_, String>(0),
+            )
+            .optional())?
+        else {
+            return Ok(None);
+        };
+        let changed = if succeeded {
+            // Record even not-yet-saved IDs. A late save must neither recreate the delivered
+            // draft nor remove a newer head listed in that save's replaces field.
+            sql(tx.execute(
+                "INSERT INTO draft_saves(bench,session,id)
+                    SELECT ?1,?2,id FROM draft_delivery_versions WHERE command=?3
+                    ON CONFLICT(bench,session,id) DO NOTHING",
+                params![bench, session, command],
+            ))?;
+            sql(tx.execute(
+                "DELETE FROM draft_heads WHERE bench=?1 AND session=?2 AND id IN
+                    (SELECT id FROM draft_delivery_versions WHERE command=?3)",
+                params![bench, session, command],
+            ))? != 0
+        } else {
+            false
+        };
+        sql(tx.execute("DELETE FROM draft_deliveries WHERE command=?1", [command]))?;
+        sql(tx.commit())?;
+        Ok(changed.then_some(bench))
     }
 
     pub(in crate::router::workbench) fn cleanup_drafts(&mut self) -> Result<ExpiredDrafts, String> {
@@ -203,6 +314,29 @@ impl Store {
     ) -> Result<Event, String> {
         state(&self.db, bench, session)
     }
+}
+
+fn allow_drafts(db: &Connection, actor: &Device, bench: &str, session: &str) -> Result<(), String> {
+    let opted_in: bool = sql(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices d JOIN members m
+            ON m.device=d.id AND m.bench=d.selected
+            WHERE d.id=?1 AND d.selected=?2 AND m.drafts=1)",
+        params![actor.id, bench],
+        |row| row.get(0),
+    ))?;
+    if !opted_in || !load_layout(db, bench)?.tabs.iter().any(|id| id == session) {
+        return Err(NO_ACCESS.into());
+    }
+    Ok(())
+}
+
+fn record_save(db: &Connection, bench: &str, session: &str, id: Uuid) -> Result<bool, String> {
+    sql(db.execute(
+        "INSERT INTO draft_saves(bench,session,id) VALUES(?1,?2,?3)
+            ON CONFLICT(bench,session,id) DO NOTHING",
+        params![bench, session, id.as_bytes().as_slice()],
+    ))
+    .map(|rows| rows != 0)
 }
 
 fn now() -> Result<i64, String> {
@@ -262,15 +396,10 @@ impl Draft<'_> {
         let id = version_id(id)?;
         // Keep only the opaque save ID after a version is gone. A retry must never recreate it,
         // even after its content and attachments expire.
-        let recorded = sql(self.db.execute(
-            "INSERT INTO draft_saves(bench,session,id) VALUES(?1,?2,?3)
-                ON CONFLICT(bench,session,id) DO NOTHING",
-            params![self.bench, self.session, id.as_bytes().as_slice()],
-        ))?;
-        if recorded == 0 {
+        if !record_save(self.db, self.bench, self.session, id)? {
             return Ok(false);
         }
-        self.remove_heads(replaces)?;
+        self.remove_heads(replaces, false)?;
         let version = serde_json::to_vec(&StoredVersion {
             id: &id.to_string(),
             author: &self.actor.label,
@@ -310,7 +439,7 @@ impl Draft<'_> {
         Ok(true)
     }
 
-    fn remove_heads(&self, versions: &[String]) -> Result<bool, String> {
+    fn remove_heads(&self, versions: &[String], tombstone: bool) -> Result<bool, String> {
         let mut changed = false;
         if !versions.is_empty() {
             let mut remove = sql(self
@@ -318,6 +447,9 @@ impl Draft<'_> {
                 .prepare("DELETE FROM draft_heads WHERE bench=?1 AND session=?2 AND id=?3"))?;
             for id in versions {
                 let id = version_id(id)?;
+                if tombstone {
+                    record_save(self.db, self.bench, self.session, id)?;
+                }
                 changed |= sql(remove.execute(params![
                     self.bench,
                     self.session,
@@ -620,7 +752,11 @@ mod tests {
 
     impl Fixture {
         fn new(devices: &[&Device]) -> Self {
-            let mut store = Store::open(Path::new(":memory:")).unwrap();
+            Self::open(Path::new(":memory:"), devices)
+        }
+
+        fn open(path: &Path, devices: &[&Device]) -> Self {
+            let mut store = Store::open(path).unwrap();
             let tx = store.db.transaction().unwrap();
             let bench = create(
                 &tx,
@@ -756,6 +892,128 @@ mod tests {
         assert_eq!(f.act(&left, &left_edit).unwrap(), remaining);
         assert_eq!(f.act(&right, &clear).unwrap(), remaining);
         assert_eq!(f.act(&left, &Action::Read).unwrap(), remaining);
+    }
+
+    #[test]
+    fn draft_delivery_survives_restart_and_tombstones_an_interrupted_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("workbenches.sqlite3");
+        let sender = device("sender");
+        let other = device("other");
+        let mut f = Fixture::open(&db, &[&sender, &other]);
+        let attachment = file(3);
+        f.act(&sender, &begin(&attachment)).unwrap();
+        f.act(&sender, &chunk(&attachment, 0, b"old")).unwrap();
+        f.act(
+            &sender,
+            &save(1, &[], "old caption", vec![attachment.clone()]),
+        )
+        .unwrap();
+        let command = "journal:send";
+        f.store
+            .bind_draft_delivery(&sender, &f.bench, SESSION, command, &[id(1), id(2)], || {
+                true
+            })
+            .unwrap();
+        // A distinct attachment edit, and a different device's head, do not
+        // inherit a command bound to the editor's exact earlier versions.
+        f.act(&sender, &save(3, &[], "old caption", vec![])).unwrap();
+        f.act(&other, &save(4, &[], "other device", vec![])).unwrap();
+        let Fixture { store, bench } = f;
+        drop(store);
+
+        let mut f = Fixture {
+            store: Store::open(&db).unwrap(),
+            bench,
+        };
+        let original = f
+            .store
+            .draft_at(&sender, &f.bench, SESSION, &Action::Read, || true, START)
+            .unwrap();
+        assert_eq!(original.deliveries, [command]);
+        assert_eq!(state(original.event).len(), 3);
+        let unrelated = f
+            .store
+            .draft_at(&other, &f.bench, SESSION, &Action::Read, || true, START)
+            .unwrap();
+        assert!(unrelated.deliveries.is_empty());
+        assert_eq!(
+            f.store.settle_draft_delivery(OTHER, command, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            f.store.settle_draft_delivery(SESSION, command, true).unwrap(),
+            Some(f.bench.clone()),
+        );
+
+        let Fixture { store, bench } = f;
+        drop(store);
+        let mut f = Fixture {
+            store: Store::open(&db).unwrap(),
+            bench,
+        };
+        let remaining = f
+            .act(
+                &sender,
+                &save(2, &[1, 3], "delivered before sync", vec![attachment]),
+            )
+            .unwrap();
+        assert_eq!(
+            state(remaining)
+                .into_iter()
+                .map(|version| version.id)
+                .collect::<Vec<_>>(),
+            [id(3), id(4)],
+        );
+        let after = f
+            .store
+            .draft_at(&sender, &f.bench, SESSION, &Action::Read, || true, START)
+            .unwrap();
+        assert!(after.deliveries.is_empty());
+    }
+
+    #[test]
+    fn unsuccessful_draft_delivery_keeps_committed_and_late_versions_recoverable() {
+        let sender = device("sender");
+        let mut f = Fixture::new(&[&sender]);
+        let attachment = file(3);
+        f.act(&sender, &begin(&attachment)).unwrap();
+        let command = "journal:send";
+        f.store
+            .bind_draft_delivery(&sender, &f.bench, SESSION, command, &[id(1), id(2)], || {
+                true
+            })
+            .unwrap();
+        f.act(&sender, &save(1, &[], "older text", vec![])).unwrap();
+        f.act(&sender, &chunk(&attachment, 0, b"pdf")).unwrap();
+
+        // Pending or unknown would leave the binding alone. A definitive
+        // rejection forgets the binding, not the current or still-uploading draft.
+        assert_eq!(
+            f.store.settle_draft_delivery(SESSION, command, false).unwrap(),
+            None
+        );
+        let after = f
+            .store
+            .draft_at(&sender, &f.bench, SESSION, &Action::Read, || true, START)
+            .unwrap();
+        assert!(after.deliveries.is_empty());
+        assert_eq!(state(after.event)[0].id, id(1));
+        let late = f
+            .act(
+                &sender,
+                &save(2, &[1], "keep this draft", vec![attachment.clone()]),
+            )
+            .unwrap();
+        assert_eq!(state(late)[0].content.files, std::slice::from_ref(&attachment));
+        assert_eq!(
+            f.act(&sender, &fetch(&attachment, 0)).unwrap(),
+            Event::Chunk {
+                id: attachment.id,
+                offset: 0,
+                data: STANDARD.encode(b"pdf"),
+            },
+        );
     }
 
     #[test]

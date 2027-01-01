@@ -978,6 +978,10 @@ pub enum Client {
         session: String,
         action: crate::drafts::Action,
     },
+    SendDraft {
+        delivery: crate::drafts::Delivery,
+        action: Box<Client>,
+    },
     Workbench {
         request: String,
         selected: String,
@@ -1395,6 +1399,8 @@ pub enum Server {
         idle: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         workbench: bool,
+        #[serde(default, rename = "draftDelivery", skip_serializing_if = "std::ops::Not::not")]
+        draft_delivery: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shell: bool,
         #[serde(default)]

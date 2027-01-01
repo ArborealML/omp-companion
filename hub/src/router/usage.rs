@@ -16,6 +16,7 @@ pub(super) struct Usage {
 struct Cache {
     manager: Arc<Manager>,
     received: Instant,
+    native_home_available: bool,
     snapshot: Option<Snapshot>,
 }
 
@@ -72,6 +73,7 @@ impl Hub {
         if let Some(cache) = &mut self.usage.cache
             && cache.received.elapsed() < CACHE_LIFETIME
             && manager.same_usage_profile(&cache.manager)
+            && manager.native_usage_available() == cache.native_home_available
         {
             return reply(client, request, &mut cache.snapshot);
         }
@@ -89,6 +91,7 @@ impl Hub {
                 hub.manager.as_ref().is_some_and(|current| current.same_usage_profile(&manager))
                     && flight.waiters.keys().any(|peer| hub.peers.get(peer).is_some_and(Peer::paired_authorized))
             });
+            let native_home_available = authorized() && manager.native_usage_available();
             let mut snapshot = manager.read_usage(authorized).await;
             let Some(hub) = weak.upgrade() else { return };
             let mut hub = hub.borrow_mut();
@@ -105,9 +108,9 @@ impl Hub {
                     replied = true;
                 }
             }
-            if current && replied {
+            if current && replied && manager.native_usage_available() == native_home_available {
                 // Cache failures too so repeated clicks cannot hammer the quota endpoint.
-                hub.usage.cache = Some(Cache { manager, received: Instant::now(), snapshot });
+                hub.usage.cache = Some(Cache { manager, received: Instant::now(), native_home_available, snapshot });
             }
         });
     }

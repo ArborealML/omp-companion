@@ -1,6 +1,6 @@
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{fs, os::unix::fs::{PermissionsExt, symlink}};
 
-use omp_core::usage::Billing;
+use omp_core::usage::{Billing, State};
 use tokio::{sync::mpsc, task::LocalSet, time::timeout};
 
 use super::*;
@@ -20,6 +20,21 @@ printf 'launch\n' >> starts
 const QUOTAS: &str = r#"
 printf '%s\n' '{"generatedAt":1000,"reports":[{"provider":"example","fetchedAt":900,"limits":[{"label":"Five hours","amount":{"usedFraction":0.23}}]}]}'
 "#;
+const NATIVE_CHECKS: &str = r#"
+[ "$#" = 2 ]
+[ "$*" = 'usage --json' ]
+[ "$PWD" = "${HOME%/*}/profile" ]
+[ "$HOME" = "${PWD%/*}/native-home" ]
+[ "$USERPROFILE" = "$HOME" ]
+[ "${PI_CODING_AGENT_DIR-unset}" = unset ]
+[ "${OMP_HUB_TOKEN-unset}" = unset ]
+[ "${OMP_BRIDGE_TOKEN-unset}" = unset ]
+if IFS= read -r line; then exit 1; fi
+printf 'launch\n' >> "$HOME/starts"
+"#;
+const NATIVE_QUOTAS: &str = r#"
+printf '%s\n' '{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.2}]}]}}}'
+"#;
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -38,9 +53,26 @@ impl Fixture {
         let omp = dir.join("omp");
         fs::write(&omp, format!("#!/bin/sh\nset -eu\n{CHECKS}\n{script}")).unwrap();
         fs::set_permissions(&omp, fs::Permissions::from_mode(0o700)).unwrap();
+        let project = dir.join("project");
+        fs::create_dir(&project).unwrap();
         let hub = Hub::new(root.clone(), None);
-        hub.borrow_mut().manager = Some(Arc::new(Manager::for_test(&root, omp, profile.clone(), None).unwrap()));
+        hub.borrow_mut().manager = Some(Arc::new(Manager::for_test(&root, omp, profile.clone(), Some(project)).unwrap()));
         Self { _temp: temp, profile, hub }
+    }
+
+    fn native_home(&self) -> PathBuf {
+        self.profile.with_file_name("native-home")
+    }
+
+    fn with_native(self, script: &str) -> Self {
+        let home = self.native_home();
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let agy = bin.join("agy");
+        fs::write(&agy, format!("#!/bin/sh\nset -eu\n{NATIVE_CHECKS}\n{script}")).unwrap();
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+        Arc::get_mut(self.hub.borrow_mut().manager.as_mut().unwrap()).unwrap().use_test_native_usage(&home).unwrap();
+        self
     }
 
     fn connect(&self, paired: bool) -> (PeerId, watch::Sender<()>, mpsc::Receiver<Utf8Bytes>) {
@@ -126,7 +158,7 @@ async fn usage_requires_pairing_and_managed_profile_and_coalesces_across_clients
 #[tokio::test]
 async fn usage_revoked_before_spawn_does_not_touch_the_profile() {
     LocalSet::new().run_until(async {
-        let f = Fixture::new(QUOTAS);
+        let f = Fixture::new(QUOTAS).with_native(NATIVE_QUOTAS);
         let (peer, revoke, mut rx) = f.connect(true);
         management(&mut rx, true);
         f.send(peer, "revoked before spawn");
@@ -138,6 +170,7 @@ async fn usage_revoked_before_spawn_does_not_touch_the_profile() {
             }
         }).await.unwrap();
         assert!(!f.profile.join("starts").exists());
+        assert!(!f.native_home().join("starts").exists());
         while let Ok(frame) = rx.try_recv() {
             assert!(!matches!(serde_json::from_str::<Server>(&frame).unwrap(), Server::Usage { .. }));
         }
@@ -171,6 +204,79 @@ async fn usage_rechecks_authorization_between_spawn_and_reply() {
         f.send(b, "replaced profile");
         assert!(reply_of(&mut b_rx, "replaced profile").await.is_none());
         assert!(!f.profile.join("starts").exists());
+    }).await;
+}
+
+#[tokio::test]
+async fn usage_keeps_native_and_omp_failures_independent() {
+    LocalSet::new().run_until(async {
+        let f = Fixture::new("printf 'private diagnostic' >&2; exit 1").with_native(NATIVE_QUOTAS);
+        let (peer, _revocation, mut rx) = f.connect(true);
+        f.send(peer, "native only");
+        let data = reply_of(&mut rx, "native only").await.unwrap();
+        assert!(data.omp_unavailable);
+        assert_eq!(data.reports[0].provider, "agy");
+        assert_eq!(data.reports[0].limits[0].remaining(), Some(20));
+
+        let f = Fixture::new(QUOTAS).with_native("printf 'Login required: private@example.test' >&2; exit 1");
+        let (peer, _revocation, mut rx) = f.connect(true);
+        f.send(peer, "omp only");
+        let data = reply_of(&mut rx, "omp only").await.unwrap();
+        assert!(!data.omp_unavailable);
+        assert_eq!(data.reports[0].limits[0].remaining(), Some(77));
+        assert_eq!(data.reports[1].state, State::Disconnected);
+        assert!(!serde_json::to_string(&data).unwrap().contains("private"));
+    }).await;
+}
+
+#[tokio::test]
+async fn usage_never_executes_an_agy_link_into_an_approved_project_or_a_replaced_home() {
+    LocalSet::new().run_until(async {
+        let f = Fixture::new(QUOTAS).with_native(NATIVE_QUOTAS);
+        let home = f.native_home();
+        let bin = home.join(".local/bin/agy");
+        let project_bin = f.profile.with_file_name("project").join("agy");
+        fs::rename(&bin, &project_bin).unwrap();
+        symlink(&project_bin, &bin).unwrap();
+        let (peer, _revocation, mut rx) = f.connect(true);
+        f.send(peer, "untrusted project link");
+        let data = reply_of(&mut rx, "untrusted project link").await.unwrap();
+        assert_eq!(data.reports[1].state, State::NotInstalled);
+        assert!(!home.join("starts").exists());
+
+        // A changed native home invalidates the cache, without blocking OMP.
+        fs::rename(&home, home.with_file_name("previous-native-home")).unwrap();
+        fs::create_dir(&home).unwrap();
+        f.send(peer, "replaced native home");
+        let data = reply_of(&mut rx, "replaced native home").await.unwrap();
+        assert_eq!(data.reports[1].state, State::Unavailable);
+        assert!(!data.omp_unavailable);
+        assert_eq!(f.starts().unwrap(), 2);
+    }).await;
+}
+
+#[tokio::test]
+async fn usage_stops_both_probes_when_the_last_paired_waiter_is_revoked() {
+    LocalSet::new().run_until(async {
+        let gated = "while [ ! -f release ]; do /bin/sleep 0.01; done";
+        let f = Fixture::new(&format!("{gated}\n{QUOTAS}")).with_native(&format!("{gated}\n{NATIVE_QUOTAS}"));
+        let (peer, revoke, mut rx) = f.connect(true);
+        f.send(peer, "revoked while both running");
+        timeout(Duration::from_secs(2), async {
+            while !f.profile.join("starts").exists() || !f.native_home().join("starts").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        revoke.send(()).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while f.hub.borrow().usage.flight.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert!(f.hub.borrow().usage.cache.is_none());
+        while let Ok(frame) = rx.try_recv() {
+            assert!(!matches!(serde_json::from_str::<Server>(&frame).unwrap(), Server::Usage { .. }));
+        }
     }).await;
 }
 

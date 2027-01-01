@@ -23,6 +23,8 @@ pub struct ReviewSettings {
     pub revision: String,
     pub model: String,
     pub investigate: bool,
+    #[serde(default, rename = "agyAutoApprove", skip_serializing_if = "Option::is_none")]
+    pub agy_auto_approve: Option<bool>,
     pub rules: Vec<ReviewRule>,
     pub scopes: Vec<ReviewScope>,
 }
@@ -45,6 +47,10 @@ pub enum ReviewEdit {
     Configure {
         model: String,
         investigate: bool,
+    },
+    #[serde(rename = "agy-auto-approve")]
+    AgyAutoApprove {
+        enabled: bool,
     },
 }
 
@@ -150,6 +156,34 @@ mod tests {
                 text: "Build locally.".into(),
             }],
         );
+    }
+
+    #[test]
+    fn agy_auto_approval_distinguishes_off_from_an_older_cli() {
+        let mut wire = json!({
+            "revision": "one",
+            "model": "",
+            "investigate": true,
+            "scopes": ["chat"],
+            "rules": []
+        });
+        assert_eq!(
+            serde_json::from_value::<ReviewSettings>(wire.clone())
+                .unwrap()
+                .agy_auto_approve,
+            None,
+        );
+        wire["agyAutoApprove"] = json!(false);
+        let off: ReviewSettings = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(off.agy_auto_approve, Some(false));
+        assert_eq!(serde_json::to_value(off).unwrap(), wire);
+
+        for invalid in [
+            json!({"op":"agy-auto-approve","enabled":true,"scope":"global"}),
+            json!({"op":"agy-auto-approve","enabled":true,"choice":1}),
+        ] {
+            assert!(serde_json::from_value::<ReviewEdit>(invalid).is_err());
+        }
     }
 
     #[test]

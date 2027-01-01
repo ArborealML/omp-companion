@@ -684,6 +684,11 @@ async fn main() -> io::Result<()> {
     }
     #[cfg(target_os = "linux")]
     let member = collaboration::Service::open(&registry, &identity.pin, &root, paired_only)?;
+    let solo = paired_only;
+    #[cfg(target_os = "linux")]
+    let solo = solo && member.is_none();
+    registry.borrow_mut().configure_private_links(solo,
+        env::var_os("OMP_HUB_PRIVATE_LINKING").is_some_and(|value| value == "1"));
     let additional = match lifecycle::additional_sessions(&root) {
         Ok(additional) => additional,
         Err(error) => {

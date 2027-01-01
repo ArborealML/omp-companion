@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use uuid::Uuid;
 
 mod drafts;
-pub(super) use drafts::{AppliedDraft, ExpiredDrafts, draft_request_size};
+pub(super) use drafts::{AppliedDraft, ExpiredDrafts, draft_delivery_size, draft_request_size};
 
 pub(super) const STALE: &str = "This workbench changed. Refresh it and try again.";
 pub(super) const DENIED: &str = "This connection cannot access workbenches.";

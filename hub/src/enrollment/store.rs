@@ -80,7 +80,7 @@ pub(crate) fn unavailable() -> io::Error {
 
 fn storage(_: impl std::error::Error) -> io::Error { unavailable() }
 
-fn now() -> io::Result<i64> {
+pub(super) fn now() -> io::Result<i64> {
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_err(storage)?.as_secs();
     i64::try_from(seconds).map_err(storage)
 }
@@ -328,6 +328,10 @@ impl Store {
     pub(super) fn projection(&self) -> Projection { self.state.projection() }
 
     pub(super) fn paired_only(&self) -> bool { self.witness.paired_only }
+
+    pub(super) fn current_witness(&self) -> bool {
+        self.witness.pending.is_none() && read_witness(&self.authority).is_ok_and(|witness| witness == self.witness)
+    }
 
     pub(super) fn require_paired_only(&mut self) -> io::Result<()> {
         if self.witness.pending.is_some() || read_witness(&self.authority)? != self.witness {

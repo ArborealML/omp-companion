@@ -5,7 +5,7 @@ mod tests;
 
 use super::{Hub, Manager, Peer, PeerId, encode};
 use omp_core::{
-    drafts::{Action as DraftAction, Event as DraftEvent},
+    drafts::{Action as DraftAction, Delivery, Event as DraftEvent},
     protocol::Server,
     workbench::{Action, Change, Device, Snapshot},
 };
@@ -32,6 +32,7 @@ pub(super) struct Workbenches {
     busy: bool,
     cleanup_due: bool,
     queue: VecDeque<Job>,
+    settlements: VecDeque<Settlement>,
 }
 
 struct Job {
@@ -50,13 +51,23 @@ enum Operation {
         session: String,
         action: DraftAction,
     },
+    Bind {
+        session: String,
+        command: String,
+        versions: Vec<String>,
+        proceed: ForwardDelivery,
+    },
+}
+
+type ForwardDelivery = Box<dyn FnOnce(&mut Hub) + Send>;
+
+struct Settlement {
+    session: String,
+    command: String,
+    succeeded: bool,
 }
 
 impl Job {
-    fn draft(&self) -> bool {
-        matches!(self.operation, Operation::Draft { .. })
-    }
-
     fn error(self, error: String) -> Utf8Bytes {
         match self.operation {
             Operation::Workbench { .. } => response(self.request, None, Some(error)),
@@ -71,16 +82,21 @@ impl Job {
                 })
             }
             Operation::Draft { .. } => encode(&Server::Error { id: None, error }),
+            Operation::Bind { session, .. } => encode(&Server::Result {
+                id: session,
+                request: self.request,
+                error: Some(error),
+            }),
         }
     }
 }
 
-enum Audience {
-    Reply { subscribe: bool },
-    Subscribers(Vec<PeerId>),
+enum Frame {
+    Reply { subscribe: bool, frame: Utf8Bytes },
+    Subscribers(Vec<PeerId>, Utf8Bytes),
+    Forward(ForwardDelivery),
 }
 
-type Frame = (Audience, Utf8Bytes);
 type Subscribers = HashMap<String, Vec<PeerId>>;
 
 fn response(request: String, snapshot: Option<Snapshot>, error: Option<String>) -> Utf8Bytes {
@@ -154,6 +170,45 @@ impl Hub {
         });
     }
 
+    pub(super) fn bind_draft_delivery(
+        &mut self,
+        peer: PeerId,
+        id: String,
+        request: String,
+        command: String,
+        delivery: Delivery,
+        proceed: impl FnOnce(&mut Hub) + Send + 'static,
+    ) {
+        self.queue_workbench(Job {
+            peer,
+            request,
+            selected: delivery.selected,
+            operation: Operation::Bind {
+                session: id,
+                command,
+                versions: delivery.versions,
+                proceed: Box::new(proceed),
+            },
+        });
+    }
+
+    pub(super) fn settle_draft_delivery(
+        &mut self,
+        session: String,
+        command: String,
+        succeeded: bool,
+    ) {
+        if self.workbench.path.is_none() {
+            return;
+        }
+        self.workbench.settlements.push_back(Settlement {
+            session,
+            command,
+            succeeded,
+        });
+        self.next_workbench();
+    }
+
     fn queue_workbench(&mut self, job: Job) {
         let Some(client) = self.peers.get_mut(&job.peer) else {
             return;
@@ -171,7 +226,12 @@ impl Hub {
                 .as_ref()
                 .is_some_and(|devices| devices.borrow().contains(id))
         });
-        if !paired || (job.draft() && !client.workbench_subscribed) || self.manager.is_none() {
+        // An auxiliary composer can send via its paired device without opening
+        // a separate workbench subscription. The store still checks its opt-in.
+        if !paired
+            || (matches!(job.operation, Operation::Draft { .. }) && !client.workbench_subscribed)
+            || self.manager.is_none()
+        {
             return client.send(job.error(DENIED.into()));
         }
         let size = match &job.operation {
@@ -179,6 +239,9 @@ impl Hub {
             Operation::Draft { session, action } => {
                 store::draft_request_size(&job.selected, session, action)
             }
+            Operation::Bind {
+                session, versions, ..
+            } => store::draft_delivery_size(&job.selected, session, versions),
         };
         if let Err(error) = size {
             return client.send(job.error(error));
@@ -204,6 +267,22 @@ impl Hub {
 
     fn next_workbench(&mut self) {
         if self.workbench.busy {
+            return;
+        }
+        if let Some(settlement) = self.workbench.settlements.pop_front() {
+            let subscribers = self.workbench_subscribers(None);
+            self.run_workbench(None, move |store, send| {
+                let Settlement {
+                    session,
+                    command,
+                    succeeded,
+                } = settlement;
+                if let Ok(store) = store
+                    && let Ok(Some(bench)) = store.settle_draft_delivery(&session, &command, succeeded)
+                {
+                    push_draft_state(store, bench, session, &subscribers, &send);
+                }
+            });
             return;
         }
         if std::mem::take(&mut self.workbench.cleanup_due) && self.manager.is_some() {
@@ -254,6 +333,7 @@ impl Hub {
                 } => Subscribers::new(),
                 Operation::Workbench { .. } => self.workbench_subscribers(Some(peer)),
                 Operation::Draft { .. } => self.workbench_subscribers(None),
+                Operation::Bind { .. } => Subscribers::new(),
             };
             self.run_workbench(Some(peer), move |store, send| {
                 let connected = || {
@@ -306,6 +386,34 @@ impl Hub {
                         allowed,
                         &send,
                     ),
+                    Operation::Bind {
+                        session,
+                        command,
+                        versions,
+                        proceed,
+                    } => match store.bind_draft_delivery(
+                        &actor,
+                        &job.selected,
+                        &session,
+                        &command,
+                        &versions,
+                        allowed,
+                    ) {
+                        Ok(()) => {
+                            let _ = send.blocking_send(Frame::Forward(proceed));
+                        }
+                        Err(error) => {
+                            reply(
+                                &send,
+                                false,
+                                encode(&Server::Result {
+                                    id: session,
+                                    request: job.request,
+                                    error: Some(error),
+                                }),
+                            );
+                        }
+                    },
                 }
             });
             return;
@@ -356,7 +464,7 @@ impl Hub {
                 work(Ok(store.as_mut().unwrap()), send);
                 store
             });
-            while let Some((audience, frame)) = frames.recv().await {
+            while let Some(message) = frames.recv().await {
                 let Some(hub) = weak.upgrade() else { return };
                 let mut hub = hub.borrow_mut();
                 if hub.manager.is_none() {
@@ -366,8 +474,8 @@ impl Hub {
                 let authorized = |client: &Peer| {
                     workbench_identity(client).is_some_and(|(id, _)| paired.contains(id))
                 };
-                match audience {
-                    Audience::Reply { subscribe } => {
+                match message {
+                    Frame::Reply { subscribe, frame } => {
                         if let Some(id) = peer
                             && let Some(client) = hub.peers.get_mut(&id)
                             && authorized(client)
@@ -376,7 +484,7 @@ impl Hub {
                             client.send(frame);
                         }
                     }
-                    Audience::Subscribers(peers) => {
+                    Frame::Subscribers(peers, frame) => {
                         for peer in peers {
                             if let Some(client) = hub
                                 .peers
@@ -385,6 +493,14 @@ impl Hub {
                             {
                                 client.send(frame.clone());
                             }
+                        }
+                    }
+                    Frame::Forward(proceed) => {
+                        if peer
+                            .and_then(|id| hub.peers.get(&id))
+                            .is_some_and(authorized)
+                        {
+                            proceed(&mut hub);
                         }
                     }
                 }
@@ -482,8 +598,7 @@ enum CatalogTab<'a> {
 }
 
 fn reply(send: &mpsc::Sender<Frame>, subscribe: bool, frame: Utf8Bytes) -> bool {
-    send.blocking_send((Audience::Reply { subscribe }, frame))
-        .is_ok()
+    send.blocking_send(Frame::Reply { subscribe, frame }).is_ok()
 }
 
 fn process(
@@ -520,8 +635,8 @@ fn process(
             if let Some(peers) = subscribers.remove(&device)
                 && let Ok(snapshot) = store.current(&device)
                 && send
-                    .blocking_send((
-                        Audience::Subscribers(peers),
+                    .blocking_send(Frame::Subscribers(
+                        peers,
                         response(String::new(), Some(snapshot), None),
                     ))
                     .is_err()
@@ -544,15 +659,36 @@ fn process_draft(
     allowed: impl Fn() -> bool,
     send: &mpsc::Sender<Frame>,
 ) {
-    let (event, changed, mut expired) =
-        match store.draft(actor, &selected, &session, action, allowed) {
-            Ok(AppliedDraft {
-                event,
-                changed,
-                expired,
-            }) => (event, changed, expired),
-            Err(message) => (DraftEvent::Error { message }, false, ExpiredDrafts::new()),
-        };
+    let AppliedDraft {
+        event,
+        changed,
+        mut expired,
+        deliveries,
+    } = match store.draft(actor, &selected, &session, action, allowed) {
+        Ok(applied) => applied,
+        Err(message) => AppliedDraft {
+            event: DraftEvent::Error { message },
+            changed: false,
+            expired: ExpiredDrafts::new(),
+            deliveries: Vec::new(),
+        },
+    };
+    if !deliveries.is_empty()
+        && !reply(
+            send,
+            false,
+            encode(&Server::Draft {
+                request: request.clone(),
+                selected: selected.clone(),
+                session: session.clone(),
+                event: DraftEvent::Deliveries {
+                    commands: deliveries,
+                },
+            }),
+        )
+    {
+        return;
+    }
     let mut message = Server::Draft {
         request,
         selected,
@@ -580,7 +716,7 @@ fn process_draft(
             if !peers.is_empty() {
                 request.clear();
                 if send
-                    .blocking_send((Audience::Subscribers(peers), encode(&message)))
+                    .blocking_send(Frame::Subscribers(peers, encode(&message)))
                     .is_err()
                 {
                     return;
@@ -601,12 +737,25 @@ fn push_expired(
         return;
     }
     for (selected, session) in expired {
+        if !push_draft_state(store, selected, session, subscribers, send) {
+            return;
+        }
+    }
+}
+
+fn push_draft_state(
+    store: &Store,
+    selected: String,
+    session: String,
+    subscribers: &Subscribers,
+    send: &mpsc::Sender<Frame>,
+) -> bool {
+    if !subscribers.is_empty() {
         let peers = draft_subscribers(store, &selected, &session, subscribers, None);
-        if !peers.is_empty()
-            && let Ok(event) = store.draft_state(&selected, &session)
-            && send
-                .blocking_send((
-                    Audience::Subscribers(peers),
+        if !peers.is_empty() && let Ok(event) = store.draft_state(&selected, &session) {
+            return send
+                .blocking_send(Frame::Subscribers(
+                    peers,
                     encode(&Server::Draft {
                         request: String::new(),
                         selected,
@@ -614,11 +763,10 @@ fn push_expired(
                         event,
                     }),
                 ))
-                .is_err()
-        {
-            return;
+                .is_ok();
         }
     }
+    true
 }
 
 fn draft_subscribers(

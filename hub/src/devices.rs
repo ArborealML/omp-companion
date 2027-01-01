@@ -2,7 +2,7 @@
 //! endpoint is a private Unix socket or a user-only Windows pipe, never proxied.
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -16,7 +16,7 @@ use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
-use omp_core::enrollment::{Attempt, Response};
+use omp_core::enrollment::{Attempt, Identity, PRIVATE_TOKEN_PREFIX as TOKEN_PREFIX, PrivateDevice, Response};
 use serde::{Deserialize, Serialize, Serializer};
 use subtle::ConstantTimeEq;
 use tokio::{sync::watch, time::timeout};
@@ -30,7 +30,6 @@ use uuid::Uuid;
 
 use crate::enrollment::{self, Authority};
 
-const TOKEN_PREFIX: &str = "ompdevice";
 const TOKEN_LEN: usize = TOKEN_PREFIX.len() + 64;
 const MAX_DEVICES: usize = 256;
 const MAX_REQUEST: usize = 1024;
@@ -38,6 +37,8 @@ const MAX_REPLY: usize = 128 * 1024;
 #[cfg(unix)]
 const SOCKET: &str = "admin.sock";
 const REGISTRY: &str = "devices.json";
+const PRIVATE_REGISTRY: &str = "private-links.json";
+const PRIVATE_DENIALS: &str = "private-link-denials.json";
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Record {
@@ -50,6 +51,7 @@ struct Record {
 
 struct Device {
     record: Record,
+    family: Option<PrivateFamily>,
     revoked: watch::Sender<()>,
     fenced: Arc<AtomicBool>,
 }
@@ -58,10 +60,44 @@ impl From<Record> for Device {
     fn from(record: Record) -> Self {
         Self {
             record,
+            family: None,
             revoked: watch::Sender::new(()),
             fenced: Arc::new(AtomicBool::new(false)),
         }
     }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PrivateFamily {
+    pub person: String,
+    pub name: String,
+    pub linked: bool,
+}
+
+impl PrivateFamily {
+    pub(super) fn same_person(&self, other: &Self) -> bool {
+        self.linked == other.linked && self.person == other.person
+    }
+
+    pub(super) fn identity(&self, id: &str) -> Identity {
+        Identity { enrollment: id.into(), person: self.person.clone(), name: self.name.clone(), temporary: false }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateRegistry {
+    phones: Vec<Phone<Record, PrivateFamily>>,
+    // Independent roots are recorded when their first phone is added.
+    roots: BTreeSet<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Phone<R, F> {
+    record: R,
+    family: F,
 }
 
 type ShellGrantMap = HashMap<String, ShellGrant>;
@@ -91,6 +127,10 @@ pub(super) struct Devices {
     #[cfg(unix)]
     directory: File,
     devices: BTreeMap<String, Device>,
+    private_roots: BTreeSet<String>,
+    private_denials: BTreeSet<String>,
+    phone_admission: bool,
+    private_linking: bool,
     paired: watch::Sender<Arc<HashSet<String>>>,
     terminal: watch::Sender<ShellGrantMap>,
     enrollment: Authority,
@@ -208,18 +248,42 @@ fn valid_label(label: &str) -> bool {
     !label.is_empty() && label.len() <= 120 && !label.chars().any(char::is_control)
 }
 
+fn canonical_id(id: &str) -> bool { Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) }
+
+fn invalid_registry() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid device registry.")
+}
+
+fn read_private<T: serde::de::DeserializeOwned + Default>(root: &Path, name: &str) -> io::Result<T> {
+    let path = root.join(name);
+    #[cfg(unix)]
+    let file = fs::symlink_metadata(&path).and_then(|metadata| {
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(invalid_registry());
+        }
+        File::open(&path)
+    });
+    #[cfg(windows)]
+    let file = windows_host::private_file(&path);
+    match file {
+        Ok(file) => serde_json::from_reader(file).map_err(|_| invalid_registry()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn is_device_token(token: &[u8]) -> bool {
     token.len() == TOKEN_LEN && token.starts_with(TOKEN_PREFIX.as_bytes())
 }
 
-fn token_digest(token: &[u8]) -> [u8; 32] {
+pub(super) fn token_digest(token: &[u8]) -> [u8; 32] {
     digest::digest(&digest::SHA256, token)
         .as_ref()
         .try_into()
         .expect("SHA-256 length")
 }
 
-fn new_token() -> io::Result<String> {
+pub(super) fn new_token() -> io::Result<String> {
     use std::fmt::Write as _;
     let mut random = [0u8; 32];
     SystemRandom::new()
@@ -235,7 +299,8 @@ fn new_token() -> io::Result<String> {
 
 impl Devices {
     pub(super) fn has_enrollment_state(&self) -> io::Result<bool> {
-        Ok(self.enrollment.has_state())
+        Ok(self.enrollment.has_state() || !self.private_roots.is_empty() || !self.private_denials.is_empty()
+            || self.devices.values().any(|device| device.family.is_some()))
     }
 
     pub(super) fn set_enrollment_pin(&mut self, pin: &str) -> io::Result<()> {
@@ -252,11 +317,77 @@ impl Devices {
         self.enrollment_gate.clone()
     }
 
-    pub(super) fn has_legacy(&self, id: &str) -> bool { self.devices.contains_key(id) }
+    pub(super) fn can_associate(&self, id: &str) -> bool {
+        !self.private_roots.contains(id) && !self.private_denials.contains(id)
+            && self.devices.get(id).is_some_and(|device| device.family.is_none())
+    }
+
+    pub(super) fn configure_private_links(&mut self, solo: bool, opt_in: bool) {
+        self.phone_admission = solo;
+        self.private_linking = solo && opt_in;
+        self.publish_ids();
+        self.terminal.send_replace(self.devices.iter().filter(|(id, device)| {
+            device.record.terminal && self.available(id, device)
+        }).map(|(id, _)| (id.clone(), ShellGrant::new())).collect());
+    }
+
+    pub(super) fn private_linking(&self) -> bool { self.private_linking }
+
+    pub(super) fn qr_identity(&self, id: &str) -> Option<Identity> {
+        let device = self.devices.get(id)?;
+        self.available(id, device).then_some(())?;
+        Some(device.family.as_ref()?.identity(id))
+    }
+
+    pub(super) fn family(&self, id: &str) -> Option<PrivateFamily> {
+        let device = self.devices.get(id)?;
+        self.available(id, device).then_some(())?;
+        if let Some(family) = &device.family { return Some(family.clone()); }
+        match self.enrollment.associated_person(id) {
+            Some((person, name)) => Some(PrivateFamily { person: person.clone(), name: name.clone(), linked: true }),
+            None if self.enrollment.private(id).is_none() =>
+                Some(PrivateFamily { person: id.into(), name: device.record.label.clone(), linked: false }),
+            None => None,
+        }
+    }
+
+    pub(super) fn family_is(&self, id: &str, family: &PrivateFamily) -> bool {
+        self.devices.get(id).is_some_and(|device| self.family_matches(id, device, family))
+    }
+
+    fn family_matches(&self, id: &str, device: &Device, family: &PrivateFamily) -> bool {
+        self.available(id, device) && match &device.family {
+            Some(member) => member.same_person(family),
+            None => match self.enrollment.associated_person(id) {
+                Some((person, _)) => family.linked && person == &family.person,
+                None => self.enrollment.private(id).is_none() && !family.linked && id == family.person.as_str(),
+            },
+        }
+    }
+
+    pub(super) fn family_devices(&self, family: &PrivateFamily) -> Vec<PrivateDevice> {
+        self.devices.iter().filter_map(|(id, device)| {
+            if !self.family_matches(id, device, family) { return None; }
+            Some(PrivateDevice { id: id.clone(), label: device.record.label.clone(), shell: device.record.terminal })
+        }).collect()
+    }
+
+    pub(super) fn shell_grant(&self, id: &str) -> Option<ShellGrant> {
+        self.terminal.borrow().get(id).cloned()
+    }
+
+    fn available(&self, id: &str, device: &Device) -> bool {
+        !self.enrollment.blocked() && !device.fenced.load(Ordering::Acquire) && self.enrollment.private(id) != Some(true)
+            && !self.private_denials.contains(id) && (device.family.is_none() || self.phone_admission)
+    }
+
+    fn legacy_records(&self) -> impl Iterator<Item = &Record> {
+        self.devices.values().filter(|device| device.family.is_none()).map(|device| &device.record)
+    }
 
     #[cfg(target_os = "linux")]
     pub(super) fn private_pairing_ids(&self) -> impl Iterator<Item = &str> {
-        self.devices.keys().map(String::as_str)
+        self.devices.keys().filter(|id| !self.private_denials.contains(*id)).map(String::as_str)
     }
 
     pub(super) fn revocation_fence(&self, id: &str) -> Option<RevocationFence> {
@@ -266,7 +397,8 @@ impl Devices {
     }
 
     pub(super) fn fence_protected(&self) {
-        for id in self.enrollment.protected_ids() {
+        let qr_devices = self.devices.iter().filter(|(_, device)| device.family.is_some()).map(|(id, _)| id.as_str());
+        for id in self.enrollment.protected_ids().chain(qr_devices) {
             if let Some(fence) = self.revocation_fence(id) { fence.close(); }
         }
     }
@@ -276,7 +408,8 @@ impl Devices {
         // before a newly verified private connection can subscribe.
         let mut changed = false;
         for (id, device) in &mut self.devices {
-            if device.fenced.load(Ordering::Acquire) && self.enrollment.private(id) == Some(false) {
+            if device.fenced.load(Ordering::Acquire) && self.enrollment.private(id) == Some(false)
+                && !self.private_denials.contains(id) {
                 device.revoked = watch::Sender::new(());
                 device.fenced.store(false, Ordering::Release);
                 if device.record.terminal {
@@ -293,8 +426,8 @@ impl Devices {
         let directory = registry.borrow().directory.try_clone()?;
         let (root, keep) = {
             let devices = registry.borrow();
-            let keep = devices.devices.contains_key(id).then(|| devices.devices.values()
-                .filter(|device| device.record.id != id).map(|device| device.record.clone()).collect::<Vec<_>>());
+            let keep = devices.devices.contains_key(id).then(|| devices.legacy_records()
+                .filter(|record| record.id != id).cloned().collect::<Vec<_>>());
             (devices.root.clone(), keep)
         };
         tokio::task::spawn_blocking(move || -> io::Result<()> {
@@ -309,7 +442,7 @@ impl Devices {
         Ok(())
     }
 
-    fn sync_registry(&self) -> io::Result<()> {
+    pub(super) fn sync_registry(&self) -> io::Result<()> {
         #[cfg(unix)]
         return self.directory.sync_all();
         // Windows publishes registry changes using a write-through move.
@@ -327,7 +460,7 @@ impl Devices {
 
     fn publish_ids(&self) {
         self.paired.send_replace(Arc::new(self.devices.iter().filter_map(|(id, device)| {
-            (!device.fenced.load(Ordering::Acquire) && self.enrollment.private(id) != Some(true)).then(|| id.clone())
+            self.available(id, device).then(|| id.clone())
         }).collect()));
     }
 
@@ -380,10 +513,28 @@ impl Devices {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
-        let allowed = |id: &str| !enrollment.blocked() && enrollment.private(id) != Some(true);
-        let paired = watch::Sender::new(Arc::new(devices.keys().filter(|id| allowed(id)).cloned().collect()));
+        let PrivateRegistry { phones, roots } = read_private(&root, PRIVATE_REGISTRY)?;
+        let private_denials: BTreeSet<String> = read_private(&root, PRIVATE_DENIALS)?;
+        if roots.iter().chain(&private_denials).any(|id| !canonical_id(id)) { return Err(invalid_registry()); }
+        devices.retain(|id, _| !private_denials.contains(id));
+        for Phone { record, family } in phones {
+            if private_denials.contains(&record.id) { continue; }
+            if devices.len() >= MAX_DEVICES || !canonical_id(&record.id) || !canonical_id(&family.person) || !valid_label(&record.label)
+                || !valid_label(&family.name) || roots.contains(&record.id)
+                || (!family.linked && !roots.contains(&family.person)) || enrollment.private(&record.id).is_some() {
+                return Err(invalid_registry());
+            }
+            let id = record.id.clone();
+            let mut device = Device::from(record);
+            device.family = Some(family);
+            if devices.insert(id, device).is_some() { return Err(invalid_registry()); }
+        }
+        let allowed = |device: &Device| device.family.is_none() && !enrollment.blocked()
+            && enrollment.private(&device.record.id) != Some(true);
+        let paired = watch::Sender::new(Arc::new(devices.values().filter(|device| allowed(device))
+            .map(|device| device.record.id.clone()).collect()));
         let terminal = watch::Sender::new(devices.values()
-            .filter(|device| device.record.terminal && allowed(&device.record.id))
+            .filter(|device| device.record.terminal && allowed(device))
             .map(|device| (device.record.id.clone(), ShellGrant::new()))
             .collect());
         Ok(Self {
@@ -393,6 +544,10 @@ impl Devices {
             paired,
             terminal,
             devices,
+            private_roots: roots,
+            private_denials,
+            phone_admission: false,
+            private_linking: false,
             enrollment,
             enrollment_gate: Rc::new(tokio::sync::Mutex::new(())),
         })
@@ -413,25 +568,62 @@ impl Devices {
         // Subscribe before checking the fence so a concurrent cutover cannot
         // leave a receiver that missed its only revocation signal.
         let revoked = device.revoked.subscribe();
-        let allowed = match self.enrollment.private(&device.record.id) {
-            None => true,
-            Some(denied) => verified && !denied,
-        };
-        (allowed && !device.fenced.load(Ordering::Acquire)).then(|| {
+        (self.available(&device.record.id, device)
+            && (verified || (device.family.is_none() && self.enrollment.private(&device.record.id).is_none()))).then(|| {
             (revoked, device.record.id.clone(), device.record.label.clone())
         })
     }
 
-    // Rename is the commit point. Changes are published only after it succeeds.
-    #[cfg(windows)]
     fn persist<'a>(root: &Path, records: impl IntoIterator<Item = &'a Record>) -> io::Result<()> {
-        windows_host::publish_private_file(root, REGISTRY, true, |file| {
+        Self::persist_file(root, REGISTRY, |file| {
             serde_json::Serializer::new(file).collect_seq(records).map_err(io::Error::other)
         })
     }
 
+    fn persist_families<'a>(&'a self, add: Option<Phone<&'a Record, &'a PrivateFamily>>, remove: Option<&str>) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct Image<'a> {
+            phones: Vec<Phone<&'a Record, &'a PrivateFamily>>,
+            roots: &'a BTreeSet<String>,
+        }
+        let phones = self.devices.values().filter_map(|device| {
+            if remove == Some(device.record.id.as_str()) { return None; }
+            Some(Phone { record: &device.record, family: device.family.as_ref()? })
+        }).chain(add).collect();
+        Self::persist_file(&self.root, PRIVATE_REGISTRY, |file| {
+            serde_json::to_writer(file, &Image { phones, roots: &self.private_roots }).map_err(io::Error::other)
+        })
+    }
+
+    // Phone digests stay out of the legacy file. A hub that predates verified
+    // phone linking cannot accidentally accept one on its ordinary listener.
+    pub(super) fn add_private_phone(&mut self, issuer: &str, family: &PrivateFamily,
+        label: &str, digest: [u8; 32], shell: bool,
+    ) -> io::Result<(Identity, io::Result<()>)> {
+        if self.devices.len() >= MAX_DEVICES { return Err(io::Error::other("Revoke a device before pairing another.")); }
+        let id = Uuid::new_v4().to_string();
+        let record = Record { id: id.clone(), label: label.into(), digest, terminal: shell };
+        let new_root = !family.linked && family.person == issuer && self.private_roots.insert(issuer.into());
+        if let Err(error) = self.persist_families(Some(Phone { record: &record, family }), None) {
+            if new_root { self.private_roots.remove(issuer); }
+            return Err(error);
+        }
+        let mut device = Device::from(record);
+        device.family = Some(family.clone());
+        self.devices.insert(id.clone(), device);
+        self.publish_ids();
+        if shell { self.publish_terminal(id.clone(), true); }
+        Ok((family.identity(&id), self.sync_registry()))
+    }
+
+    // Rename is the commit point. Changes are published only after it succeeds.
+    #[cfg(windows)]
+    fn persist_file(root: &Path, name: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+        windows_host::publish_private_file(root, name, true, write)
+    }
+
     #[cfg(unix)]
-    fn persist<'a>(root: &Path, records: impl IntoIterator<Item = &'a Record>) -> io::Result<()> {
+    fn persist_file(root: &Path, name: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
         let temporary = root.join(format!(".{}.tmp", Uuid::new_v4()));
         let mut file = OpenOptions::new()
             .write(true)
@@ -439,9 +631,9 @@ impl Devices {
             .mode(0o600)
             .open(&temporary)?;
         let result = (|| {
-            serde_json::Serializer::new(&mut file).collect_seq(records)?;
+            write(&mut file)?;
             file.sync_all()?;
-            fs::rename(&temporary, root.join(REGISTRY))
+            fs::rename(&temporary, root.join(name))
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -470,7 +662,7 @@ impl Devices {
         };
         Self::persist(
             &self.root,
-            self.devices.values().map(|device| &device.record).chain([&device]),
+            self.legacy_records().chain([&device]),
         )?;
         self.devices.insert(id.clone(), device.into());
         self.publish_ids();
@@ -494,14 +686,17 @@ impl Devices {
 
     fn set_terminal(&mut self, id: &str, enabled: bool) -> io::Result<Reply> {
         let id = device_id(id)?;
-        if self.enrollment.blocked() || self.enrollment.private(&id) == Some(true) {
+        if self.enrollment.blocked() || self.enrollment.private(&id) == Some(true) || self.private_denials.contains(&id) {
             return Err(enrollment::unavailable());
         }
         let device = self.devices.get_mut(&id).ok_or_else(no_device)?;
         let previous = device.record.terminal;
+        let phone = device.family.is_some();
         if previous != enabled {
             device.record.terminal = enabled;
-            if let Err(error) = Self::persist(&self.root, self.devices.values().map(|device| &device.record)) {
+            let persisted = if phone { self.persist_families(None, None) }
+                else { Self::persist(&self.root, self.legacy_records()) };
+            if let Err(error) = persisted {
                 self.devices
                     .get_mut(&id)
                     .expect("device was present")
@@ -509,21 +704,32 @@ impl Devices {
                     .terminal = previous;
                 return Err(error);
             }
-            self.publish_terminal(id, enabled);
+            self.publish_terminal(id, enabled && (!phone || self.phone_admission));
         }
         self.sync_registry()?;
         Ok(Reply::Terminal { enabled })
     }
 
-    fn revoke(&mut self, id: &str) -> io::Result<(watch::Sender<()>, io::Result<()>)> {
+    pub(super) fn revoke(&mut self, id: &str) -> io::Result<(watch::Sender<()>, io::Result<()>)> {
         let id = device_id(id)?;
-        if !self.devices.contains_key(&id) {
-            return Err(no_device());
+        let phone = self.devices.get(&id).ok_or_else(no_device)?.family.is_some();
+        if (phone || self.private_roots.contains(&id)) && self.private_denials.insert(id.clone()) {
+            // Keep the denial outside both credential images. Replacing one
+            // of those files with an older copy must not restore admission.
+            if let Err(error) = Self::persist_file(&self.root, PRIVATE_DENIALS, |file| {
+                serde_json::to_writer(file, &self.private_denials).map_err(io::Error::other)
+            }) {
+                self.private_denials.remove(&id);
+                return Err(error);
+            }
+            self.revocation_fence(&id).expect("device was present").close();
+            self.sync_registry()?;
         }
-        Self::persist(
-            &self.root,
-            self.devices.values().filter(|device| device.record.id != id).map(|device| &device.record),
-        )?;
+        if phone {
+            self.persist_families(None, Some(&id))?;
+        } else {
+            Self::persist(&self.root, self.legacy_records().filter(|record| record.id != id))?;
+        }
         let revoked = self.remove_legacy(&id).expect("device was present");
         Ok((revoked, self.sync_registry()))
     }
@@ -921,6 +1127,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn private_qr_root_denial_survives_restoring_legacy_pairings() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = registry_for_test(root.path().join("devices"));
+        let path = registry.borrow().root.clone();
+        let (issuer, issuer_key) = pair_for_test(&registry, "Laptop");
+        let phone_key = new_token().unwrap();
+        {
+            let mut devices = registry.borrow_mut();
+            devices.configure_private_links(true, true);
+            let family = devices.family(&issuer).unwrap();
+            let (identity, synced) = devices.add_private_phone(
+                &issuer, &family, "Phone", token_digest(phone_key.as_bytes()), true,
+            ).unwrap();
+            synced.unwrap();
+            let key = devices.authenticate_verified(phone_key.as_bytes()).unwrap();
+            assert_eq!(key.1, identity.enrollment);
+            assert!(devices.shell_grant(&key.1).is_some());
+            assert!(devices.authenticate(phone_key.as_bytes()).is_none());
+        }
+        let old_pairings = fs::read(path.join(REGISTRY)).unwrap();
+        assert!(matches!(registry.borrow_mut().revoke(&issuer), Ok((_, Ok(())))));
+        drop(registry);
+        fs::write(path.join(REGISTRY), old_pairings).unwrap();
+        let mut reopened = Devices::open(path).unwrap();
+        reopened.configure_private_links(true, true);
+        assert!(reopened.authenticate(issuer_key.as_bytes()).is_none());
+        assert!(reopened.authenticate_verified(issuer_key.as_bytes()).is_none());
+        let (_, phone, _) = reopened.authenticate_verified(phone_key.as_bytes()).unwrap();
+        assert_eq!(reopened.qr_identity(&phone).unwrap().person, issuer);
+        assert!(reopened.shell_grant(&phone).is_some());
+    }
+
     #[tokio::test]
     async fn admin_terminal_changes_persist_and_revocation_removes_grants() {
         let root = tempfile::tempdir().unwrap();
@@ -1181,9 +1420,9 @@ mod tests {
         let denied = fs::read(&witness).unwrap();
         let offline = RefCell::new(Devices::open_with_authority(path.clone(), path_authority()).unwrap());
         assert!(offline.borrow().authenticate_verified(private_key.as_bytes()).is_none());
-        assert!(offline.borrow().has_legacy(&private_id));
+        assert!(offline.borrow().devices.contains_key(&private_id));
         assert!(matches!(apply(&offline, Command::Revoke(identity.enrollment.clone())).await, Reply::Revoked));
-        assert!(!offline.borrow().has_legacy(&private_id));
+        assert!(!offline.borrow().devices.contains_key(&private_id));
         drop(offline);
 
         // A previous database with no staged decision is not proof of abort.
@@ -1229,7 +1468,7 @@ mod tests {
             assert!(matches!(apply(&hub, Command::Revoke(identity.enrollment.clone())).await, Reply::Revoked));
             drop(hub);
             let reopened = open();
-            assert!(!reopened.borrow().has_legacy(&private_id));
+            assert!(!reopened.borrow().devices.contains_key(&private_id));
             assert!(reopened.borrow().authenticate(unrelated.as_bytes()).is_some());
             assert!(matches!(verified_enrollment(&reopened, &pin, Request::Identify { token: link.clone() }).await,
                 Response::Denied { reason: Refusal::Cancelled }));
