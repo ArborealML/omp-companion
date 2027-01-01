@@ -4,6 +4,7 @@ use omp_core::terminal::Invocation;
 use std::path::Path;
 use tokio::sync::oneshot;
 
+#[cfg(unix)]
 pub(super) const SUDO: &str = "/usr/bin/sudo";
 type Ready = oneshot::Sender<oneshot::Sender<LaunchPeers>>;
 
@@ -35,15 +36,33 @@ impl Approval {
     }
 }
 
-// Pass literal arguments; never add a shell. With a command, -k ignores
-// cached credentials and does not update the sudo timestamp.
+// Resolve before claiming the single-use request. ConPTY with a pinned
+// workspace requires an absolute executable, not a PATH lookup.
+#[cfg(windows)]
+fn administrator(command: &Invocation) -> Result<String, &'static str> {
+    if !crate::elevation::executable(&command.argv[0]) {
+        return Err("Administrator tasks require an existing Windows .exe on a local drive.");
+    }
+    std::env::current_exe()
+        .ok()
+        .filter(|path| path.is_absolute() && path.is_file())
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .ok_or("Cannot locate the hub executable for Windows elevation.")
+}
+
+// Pass literal arguments; never add a command interpreter.
 pub(super) fn program<'a>(
     command: &'a Invocation,
     administrator: Option<&'a str>,
 ) -> (&'a str, Vec<&'a str>) {
     let mut args = command.argv.iter().map(String::as_str);
     if let Some(administrator) = administrator {
-        (administrator, ["-k", "--"].into_iter().chain(args).collect())
+        // -k ignores cached credentials and does not update the sudo timestamp.
+        #[cfg(unix)]
+        let prefix = ["-k", "--"];
+        #[cfg(windows)]
+        let prefix = [crate::elevation::FLAG];
+        (administrator, prefix.into_iter().chain(args).collect())
     } else {
         (args.next().unwrap(), args.collect())
     }
@@ -74,11 +93,20 @@ impl Hub {
                 failure("This command or working directory is unavailable on the hub."),
             );
         }
-        let administrator = SUDO;
-        #[cfg(test)]
-        let administrator = self.terminals.administrator.as_deref().unwrap_or(administrator);
-        // Refuse before claiming the single-use request if sudo cannot run.
-        if command.elevated {
+        #[cfg(windows)]
+        let administrator = if command.elevated {
+            match administrator(&command) {
+                Ok(path) => Some(path),
+                Err(message) => return self.terminal_event(peer, request, project, failure(message)),
+            }
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        let administrator = if command.elevated {
+            let administrator = SUDO;
+            #[cfg(test)]
+            let administrator = self.terminals.administrator.as_deref().unwrap_or(administrator);
             #[cfg(target_os = "linux")]
             if administrator == SUDO && !worker::sudo_available() {
                 return self.terminal_event(
@@ -96,8 +124,10 @@ impl Hub {
                     failure("The hub has no sudo executable."),
                 );
             }
-        }
-        let administrator = command.elevated.then(|| administrator.to_owned());
+            Some(administrator.to_owned())
+        } else {
+            None
+        };
         let weak = self.weak.clone();
         tokio::task::spawn_local(async move {
             let claim = Hub::claim_terminal_task(
@@ -170,6 +200,28 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_administrator_task_uses_an_absolute_helper_and_preserves_argv() {
+        let command = Invocation {
+            argv: vec![
+                std::env::current_exe().unwrap().to_str().unwrap().into(),
+                "a b & %PATH%".into(),
+                String::new(),
+            ],
+            elevated: true,
+        };
+        let helper = administrator(&command).unwrap();
+        let (exe, args) = program(&command, Some(&helper));
+        assert!(Path::new(exe).is_absolute() && Path::new(exe).is_file());
+        assert_eq!(args[0], crate::elevation::FLAG);
+        assert_eq!(args[1..], command.argv);
+        let (exe, args) = program(&command, None);
+        assert_eq!(exe, command.argv[0]);
+        assert_eq!(args, command.argv[1..]);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn elevated_task_keeps_literal_arguments_and_never_opens_a_shell() {
         let mut invocation = Invocation {

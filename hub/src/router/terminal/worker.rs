@@ -255,6 +255,13 @@ impl Start {
     }
 
     fn spawn(self) -> std::io::Result<Thread> {
+        #[cfg(windows)]
+        let receipt = self
+            .execution
+            .as_ref()
+            .filter(|e| e.administrator.is_some())
+            .map(|_| crate::elevation::Receipt::new())
+            .transpose()?;
         let handle = thread::Builder::new()
             .name("omp-shell".into())
             .spawn(move || {
@@ -275,6 +282,8 @@ impl Start {
                     self.rows,
                     &self.permission,
                     Wake::new(move || current.unpark()),
+                    #[cfg(windows)]
+                    receipt.as_ref(),
                 );
                 match terminal {
                     Ok(terminal) => run(
@@ -284,6 +293,8 @@ impl Start {
                         &self.permission,
                         self.initial,
                         exit,
+                        #[cfg(windows)]
+                        receipt,
                     ),
                     Err(error) => self.initial.send(Err(error)),
                 }
@@ -396,6 +407,7 @@ fn launch_terminal(
     rows: u16,
     permission: &Permission,
     wake: Wake,
+    #[cfg(windows)] receipt: Option<&crate::elevation::Receipt>,
 ) -> Result<Terminal, &'static str> {
     if !permission.active() {
         return Err(DENIED);
@@ -427,9 +439,12 @@ fn launch_terminal(
     options.base_env = Some(&env);
     // sudo may discard TERMINFO, including the generated kitty terminfo path.
     // An administrator command must not depend on that private terminfo entry.
+    #[cfg(unix)]
     let administrator_env = administrator
         .is_some()
         .then(|| [("TERM".into(), "xterm-256color".into())]);
+    #[cfg(windows)]
+    let administrator_env = receipt.map(crate::elevation::Receipt::environment);
     if let Some(env) = &administrator_env {
         options.env = env;
     }
@@ -543,6 +558,7 @@ fn run(
     permission: &Permission,
     initial: Response,
     mut completion: Option<oneshot::Sender<i32>>,
+    #[cfg(windows)] mut receipt: Option<crate::elevation::Receipt>,
 ) {
     let mut output = Output::new();
     let mut limit = InputLimit(Instant::now());
@@ -567,6 +583,8 @@ fn run(
         drop(terminal.screen_mut().take_events());
         if info.exit().is_none() && terminal.exit_status().is_some() {
             let code = terminal.confirmed_exit_status();
+            #[cfg(windows)]
+            let code = receipt.take().map_or(code, |r| r.confirmed_exit(code));
             info.exit.store(code.map_or(i64::MIN, i64::from), Relaxed);
             if let Some(sender) = completion.take()
                 && let Some(code) = code

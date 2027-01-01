@@ -15,6 +15,13 @@ The script fetches a pinned [Tern](https://github.com/stencil-hq/tern) revision 
 
 On Windows, the build produces `target/debug/omp-hub.exe`. Run `cargo test --locked -p omp-core --test windows_host` for the Windows host checks. Submit fixes against `main`. Include the failing command and the result after the fix. Do not post tokens or private session data.
 
+On Windows, confirming an administrator task requests UAC consent on the
+computer running the hub. Specify an absolute path to an existing `.exe`.
+Use the separate Windows window for input or to stop the elevated program;
+closing the Arbalest terminal does not stop an already elevated process.
+The hub itself stays unelevated. The agent receives only the program's exit
+status or a cancellation if you decline UAC or no exit could be confirmed.
+
 ## Original project goals
 
 - **Live session driving over Tailscale:** Attach to already-running interactive OMP terminal/tmux sessions on a Linux host without killing or replacing the terminal view — read streaming transcripts, tool calls, diffs, Mermaid diagrams, and images; send prompts and interrupts; manage subagents (Agent Hub); and answer interactive `ask` questions, escalated tool approvals, and plan reviews.
