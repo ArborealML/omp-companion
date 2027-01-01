@@ -1,0 +1,4 @@
+# Required to parse the pinned Tern workspace's inherited profiles.
+[unstable]
+profile-hint-mostly-unused = true
+profile-rustflags = true

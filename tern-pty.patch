@@ -1,0 +1,1247 @@
+diff -r stock/lib/term/src/clipboard.rs strict/lib/term/src/clipboard.rs
+--- stock/lib/term/src/clipboard.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/clipboard.rs	2026-12-30 20:54:16.400403480 -0800
+@@ -984,13 +984,15 @@
+ 	/// The unsolicited paste event: while mode 5522 is set the terminal tells
+ 	/// the program which MIME types the paste holds and keeps `data` for it.
+ 	/// `one_time_password` must be freshly random; the first read using it
+-	/// receives `data` without a prompt.
++	/// receives `data` without a prompt. Only keep the paste if `offer`
++	/// accepts all of its announcement packets.
+ 	pub(crate) fn paste_event(
+ 		&mut self,
+ 		target: ClipboardTarget,
+ 		data: Vec<(String, Vec<u8>)>,
+ 		one_time_password: &str,
+-	) -> Vec<Vec<u8>> {
++		offer: impl FnOnce(Vec<Vec<u8>>) -> bool,
++	) {
+ 		let request = ReadRequest {
+ 			target,
+ 			mimes: vec![".".to_owned()],
+@@ -1001,20 +1003,23 @@
+ 			otp: one_time_password.to_owned(),
+ 		};
+ 		if !self.available(target) {
+-			return vec![request.error_reply(ClipboardStatus::Enosys)];
++			offer(vec![request.error_reply(ClipboardStatus::Enosys)]);
++			return;
+ 		}
+ 		let mime_types: Vec<String> = data.iter().map(|(mime, _)| mime.clone()).collect();
++		if !offer(vec![
++			request.status_reply(ClipboardStatus::Ok),
++			request.mime_list_reply(&mime_types),
++			request.done_reply(),
++		]) {
++			return;
++		}
+ 		if self.pastes.len() == HELD_PASTES {
+ 			self.pastes.pop_front();
+ 		}
+ 		self
+ 			.pastes
+ 			.push_back(Paste { password: one_time_password.to_owned(), target, data });
+-		vec![
+-			request.status_reply(ClipboardStatus::Ok),
+-			request.mime_list_reply(&mime_types),
+-			request.done_reply(),
+-		]
+ 	}
+ 
+ 	/// A fresh prompt token.
+@@ -1491,7 +1496,11 @@
+ 		let mut c = clipboard();
+ 		let data =
+ 			vec![("text/plain".to_owned(), b"hi".to_vec()), ("image/png".to_owned(), Vec::new())];
+-		let packets = c.paste_event(ClipboardTarget::Clipboard, data, "secret");
++		let mut packets = Vec::new();
++		c.paste_event(ClipboardTarget::Clipboard, data, "secret", |offered| {
++			packets = offered;
++			true
++		});
+ 		assert_eq!(packets.len(), 3);
+ 		assert_eq!(packets[0], b"5522;type=read:status=OK:pw=c2VjcmV0");
+ 		assert_eq!(packets[2], b"5522;type=read:status=DONE:pw=c2VjcmV0");
+diff -r stock/lib/term/src/kitten/answer.rs strict/lib/term/src/kitten/answer.rs
+--- stock/lib/term/src/kitten/answer.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/kitten/answer.rs	2026-12-30 21:08:23.642793948 -0800
+@@ -250,6 +250,10 @@
+ 			Ok((ask, text))
+ 		}
+ 
++		pub(crate) const fn retained_bytes(&self) -> usize {
++			self.typed.len()
++		}
++
+ 		/// Whether what is typed stays off the screen (a password or
+ 		/// passphrase).
+ 		pub(crate) const fn hidden(&self) -> bool {
+diff -r stock/lib/term/src/pty/conpty.rs strict/lib/term/src/pty/conpty.rs
+--- stock/lib/term/src/pty/conpty.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/pty/conpty.rs	2026-12-30 21:17:38.692854715 -0800
+@@ -77,14 +77,25 @@
+ /// found included).
+ pub(crate) fn start(command: &Spawn<'_>) -> Result<Started, TermError> {
+ 	let failed = |reason: String| TermError::Spawn { program: command.program.to_owned(), reason };
+-	let program = resolve(command.program, command.env);
++	let program = if command.opened.is_some() {
++		if !command.cwd.is_absolute() || !Path::new(command.program).is_absolute() {
++			return Err(failed("expected absolute executable and directory".into()));
++		}
++		PathBuf::from(command.program)
++	} else {
++		resolve(command.program, command.env)
++	};
+ 	let application = wide(program.as_os_str()).map_err(failed)?;
+ 	let mut line = command_line(&program, command.args).map_err(failed)?;
+ 	let env = environment_block(command.env).map_err(failed)?;
+-	let dir = directory(command.cwd, command.env)
+-		.map(|dir| wide(dir.as_os_str()))
+-		.transpose()
+-		.map_err(failed)?;
++	let dir = if command.opened.is_some() {
++		Some(wide(command.cwd.as_os_str()).map_err(failed)?)
++	} else {
++		directory(command.cwd, command.env)
++			.map(|dir| wide(dir.as_os_str()))
++			.transpose()
++			.map_err(failed)?
++	};
+ 	let open = |e: io::Error| TermError::Open(e.to_string());
+ 	let (console_in, input) = pipe().map_err(open)?;
+ 	let (output, console_out) = pipe().map_err(open)?;
+diff -r stock/lib/term/src/pty/input.rs strict/lib/term/src/pty/input.rs
+--- stock/lib/term/src/pty/input.rs	1969-12-31 16:00:00.000000000 -0800
++++ strict/lib/term/src/pty/input.rs	2026-12-30 20:55:19.858780679 -0800
+@@ -0,0 +1,205 @@
++//! Admission to a local pseudoterminal's input backlog. The transport owns
++//! the byte count and checks it before writing or retaining any part of a
++//! submission.
++
++/// A byte ceiling and a sticky indication that a submission did not fit.
++pub(super) struct Limit {
++	max:      usize,
++	overflow: bool,
++}
++
++impl Default for Limit {
++	fn default() -> Self {
++		Self { max: usize::MAX, overflow: false }
++	}
++}
++
++impl Limit {
++	pub(super) fn set(&mut self, bytes: usize) {
++		self.max = bytes;
++	}
++
++	pub(super) fn accepts(&mut self, pending: usize, bytes: usize) -> bool {
++		if bytes > self.max.saturating_sub(pending) {
++			self.overflow = true;
++			false
++		} else {
++			true
++		}
++	}
++
++	pub(super) fn take_overflow(&mut self) -> bool {
++		std::mem::take(&mut self.overflow)
++	}
++}
++
++pub(super) fn packet_bytes(packets: &[Vec<u8>]) -> usize {
++	packets.iter().map(Vec::len).sum()
++}
++
++#[cfg(any(windows, test))]
++pub(super) mod writer {
++	use std::{
++		io::{self, Write},
++		sync::Arc,
++	};
++
++	use parking_lot::Mutex;
++
++	use super::{Limit, packet_bytes};
++
++	#[derive(Default)]
++	struct Backlog {
++		limit: Limit,
++		/// Includes the packet the writer has taken but not yet sent.
++		bytes: usize,
++	}
++
++	impl Backlog {
++		fn accepts(&mut self, bytes: usize) -> bool {
++			self.limit.accepts(self.bytes, bytes)
++		}
++	}
++
++	/// The caller's end of a blocking writer's input queue. Admission is
++	/// non-blocking even if the writer cannot make progress.
++	pub(in crate::pty) struct Queue {
++		sender:  flume::Sender<Vec<u8>>,
++		backlog: Arc<Mutex<Backlog>>,
++	}
++
++	/// The end consumed by the writer thread.
++	pub(in crate::pty) struct Drain {
++		receiver: flume::Receiver<Vec<u8>>,
++		backlog:  Arc<Mutex<Backlog>>,
++	}
++
++	impl Queue {
++		pub(in crate::pty) fn new() -> (Self, Drain) {
++			let (sender, receiver) = flume::unbounded();
++			let backlog = Arc::new(Mutex::new(Backlog::default()));
++			(Self { sender, backlog: Arc::clone(&backlog) }, Drain { receiver, backlog })
++		}
++
++		pub(in crate::pty) fn set_limit(&self, bytes: usize) {
++			self.backlog.lock().limit.set(bytes);
++		}
++
++		pub(in crate::pty) fn take_overflow(&self) -> bool {
++			self.backlog.lock().limit.take_overflow()
++		}
++
++		pub(in crate::pty) fn accepts(&self, bytes: usize) -> bool {
++			self.backlog.lock().accepts(bytes)
++		}
++
++		pub(in crate::pty) fn send(&self, bytes: &[u8]) -> bool {
++			if bytes.is_empty() {
++				return true;
++			}
++			let mut backlog = self.backlog.lock();
++			if !backlog.accepts(bytes.len()) {
++				return false;
++			}
++			if self.sender.send(bytes.to_vec()).is_ok() {
++				backlog.bytes += bytes.len();
++			}
++			true
++		}
++
++		pub(in crate::pty) fn send_bulk(&self, packets: Vec<Vec<u8>>) {
++			let mut backlog = self.backlog.lock();
++			if !backlog.accepts(packet_bytes(&packets)) {
++				return;
++			}
++			for packet in packets.into_iter().filter(|packet| !packet.is_empty()) {
++				let len = packet.len();
++				if self.sender.send(packet).is_err() {
++					break;
++				}
++				backlog.bytes += len;
++			}
++		}
++	}
++
++	impl Drain {
++		/// Writes input in order until its sender is dropped or a write fails.
++		pub(in crate::pty) fn write_to(self, mut writer: impl Write) {
++			let Self { receiver, backlog } = self;
++			tracing::debug!("pty writer started");
++			while let Ok(bytes) = receiver.recv() {
++				let len = bytes.len();
++				let _span = tracing::trace_span!("pty_write", bytes = len).entered();
++				if let Err(e) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
++					if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) {
++						tracing::debug!(error = %e, "pty input closed");
++					} else {
++						tracing::warn!(error = %e, "pty writer exited after a write failure");
++					}
++					break;
++				}
++				drop(bytes);
++				backlog.lock().bytes -= len;
++			}
++			let mut backlog = backlog.lock();
++			drop(receiver);
++			backlog.bytes = 0;
++			tracing::debug!("pty writer stopped");
++		}
++	}
++
++	#[cfg(test)]
++	mod tests {
++		use std::{sync::mpsc, thread, time::Duration};
++
++		use super::*;
++
++		struct BlockFirstFlush<'a> {
++			output:  &'a mut Vec<u8>,
++			entered: Option<mpsc::Sender<()>>,
++			resume:  mpsc::Receiver<()>,
++		}
++
++		impl Write for BlockFirstFlush<'_> {
++			fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++				self.output.write(bytes)
++			}
++
++			fn flush(&mut self) -> io::Result<()> {
++				if let Some(entered) = self.entered.take() {
++					entered.send(()).unwrap();
++					self.resume.recv_timeout(Duration::from_secs(2)).unwrap();
++				}
++				Ok(())
++			}
++		}
++
++		#[test]
++		fn input_backpressure_counts_input_in_the_blocking_writer() {
++			let (queue, drain) = Queue::new();
++			let (entered, in_flush) = mpsc::channel();
++			let (resume, blocked) = mpsc::channel();
++			let mut output = Vec::new();
++			thread::scope(|scope| {
++				let writer = BlockFirstFlush { output: &mut output, entered: Some(entered), resume: blocked };
++				scope.spawn(move || drain.write_to(writer));
++				queue.set_limit(8);
++				assert!(queue.send(b"abcde"));
++				in_flush.recv_timeout(Duration::from_secs(2)).unwrap();
++				assert!(!queue.accepts(4));
++				assert!(queue.take_overflow());
++				assert!(!queue.send(b"WXYZ"));
++				assert!(queue.take_overflow());
++				queue.send_bulk(vec![b"X".to_vec(), b"YYY".to_vec()]);
++				assert!(queue.take_overflow());
++				queue.send_bulk(vec![b"f".to_vec(), b"gh".to_vec()]);
++				assert!(!queue.take_overflow());
++				assert!(!queue.send(b"Z"));
++				assert!(queue.take_overflow());
++				drop(queue);
++				resume.send(()).unwrap();
++			});
++			assert_eq!(output, b"abcdefgh");
++		}
++	}
++}
+diff -r stock/lib/term/src/pty/port.rs strict/lib/term/src/pty/port.rs
+--- stock/lib/term/src/pty/port.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/pty/port.rs	2026-12-30 21:34:17.806570391 -0800
+@@ -16,7 +16,11 @@
+ 	fs::File,
+ 	io::{PipeWriter, Write as _},
+ 	mem,
+-	os::fd::{AsRawFd as _, RawFd},
++	os::{
++		fd::{AsRawFd as _, RawFd},
++		unix::process::ExitStatusExt as _,
++	},
++	process::ExitStatus,
+ 	sync::Arc,
+ 	thread::JoinHandle,
+ };
+@@ -25,16 +29,12 @@
+ use stencil_thread::{Builder, Qos};
+ 
+ use super::{
++	input::{Limit, packet_bytes},
+ 	poller::{self, Poller},
+ 	reader::{self, Shared},
++	unix::Exit,
+ };
+ 
+-/// The exit status a program reports that this process did not start
+-/// (another daemon process started it and handed it over): the system
+-/// tells how a process ended only to its parent, so it ends as a program
+-/// its user quit does.
+-const UNTOLD: i32 = 0;
+-
+ /// Who reads a port's output.
+ enum Reading {
+ 	/// Nothing: not started, or stopped ([`Port::stop`]).
+@@ -79,12 +79,17 @@
+ #[derive(Default)]
+ struct Outbox {
+ 	/// Input waiting for room, oldest first.
+-	input:   VecDeque<u8>,
++	input:      VecDeque<u8>,
+ 	/// Whole packets waiting, in order: one clipboard read's answer.
+-	bulk:    VecDeque<Vec<u8>>,
++	bulk:       VecDeque<Vec<u8>>,
+ 	/// How many bytes of the front packet are already written; zero when no
+ 	/// packet has started.
+-	written: usize,
++	written:    usize,
++	/// Bytes retained in the bulk lane, including the written prefix of a
++	/// packet until the whole packet can be freed.
++	bulk_bytes: usize,
++	/// Admission to the two lanes together.
++	limit:      Limit,
+ }
+ 
+ impl Outbox {
+@@ -109,11 +114,10 @@
+ 			return;
+ 		}
+ 		self.written += written;
+-		if self
+-			.bulk
+-			.front()
+-			.is_some_and(|packet| self.written == packet.len())
++		if let Some(packet) = self.bulk.front()
++			&& self.written == packet.len()
+ 		{
++			self.bulk_bytes -= packet.len();
+ 			self.bulk.pop_front();
+ 			self.written = 0;
+ 		}
+@@ -138,14 +142,21 @@
+ 
+ 	/// Queues a whole packet behind what already waits.
+ 	fn push_bulk(&mut self, packet: Vec<u8>) {
++		self.bulk_bytes += packet.len();
+ 		self.bulk.push_back(packet);
+ 	}
+ 
++	/// Checks a whole submission before any part goes to the program.
++	fn accepts(&mut self, bytes: usize) -> bool {
++		self.limit.accepts(self.input.len() + self.bulk_bytes, bytes)
++	}
++
+ 	/// Drops everything waiting.
+ 	fn clear(&mut self) {
+ 		self.input.clear();
+ 		self.bulk.clear();
+ 		self.written = 0;
++		self.bulk_bytes = 0;
+ 	}
+ }
+ 
+@@ -176,8 +187,8 @@
+ 	///
+ 	/// A program this process did not start (another daemon process started
+ 	/// it and handed it over) is no child to reap: once its output ended and
+-	/// the system no longer has it, it ended with [`UNTOLD`].
+-	pub(super) fn reap(&self) -> Option<i32> {
++	/// the system no longer has it, it gets the conventional display code 0.
++	pub(super) fn reap(&self) -> Option<Exit> {
+ 		let mut child = self.child.lock();
+ 		let pid = (*child)?;
+ 		let mut status = 0;
+@@ -200,17 +211,13 @@
+ 					}
+ 					*child = None;
+ 					tracing::debug!(pid, "handed-over pty program ended");
+-					return Some(UNTOLD);
++					return Some(Exit::Unconfirmed(0));
+ 				},
+ 				_ => {
+ 					*child = None;
+-					let code = if libc::WIFEXITED(status) {
+-						libc::WEXITSTATUS(status)
+-					} else {
+-						1
+-					};
+-					tracing::debug!(pid, status = code, "pty program exited");
+-					return Some(code);
++					let status = ExitStatus::from_raw(status);
++					tracing::debug!(pid, %status, "pty program exited");
++					return Some(status.code().map_or(Exit::Unconfirmed(1), Exit::Confirmed));
+ 				},
+ 			}
+ 		}
+@@ -406,16 +413,31 @@
+ 		true
+ 	}
+ 
++	pub(super) fn set_input_limit(&self, bytes: usize) {
++		self.outbox.lock().limit.set(bytes);
++	}
++
++	pub(super) fn take_input_overflow(&self) -> bool {
++		self.outbox.lock().limit.take_overflow()
++	}
++
++	pub(super) fn accepts_input(&self, bytes: usize) -> bool {
++		self.outbox.lock().accepts(bytes)
++	}
++
+ 	/// Writes `bytes` to the program: at once as far as it has room (a key
+ 	/// goes before whole packets already waiting, though a packet half
+ 	/// written finishes first), the rest after the input already waiting, as
+ 	/// room comes. Failure means it has gone away, which the terminal
+ 	/// reports, so the bytes are dropped.
+-	pub(super) fn send(self: &Arc<Self>, bytes: &[u8]) {
++	pub(super) fn send(self: &Arc<Self>, bytes: &[u8]) -> bool {
+ 		let mut outbox = self.outbox.lock();
++		if !outbox.accepts(bytes.len()) {
++			return false;
++		}
+ 		if !outbox.input_first() {
+ 			outbox.push_input(bytes);
+-			return;
++			return true;
+ 		}
+ 		match write_some(&self.file, bytes) {
+ 			Ok(written) if written == bytes.len() => {},
+@@ -428,6 +450,7 @@
+ 			},
+ 			Err(error) => input_closed(&error),
+ 		}
++		true
+ 	}
+ 
+ 	/// Writes clipboard read answer `packets` to the program, in order, each
+@@ -437,14 +460,18 @@
+ 	/// means the program has gone away, which the terminal reports, so the
+ 	/// packets are dropped.
+ 	pub(super) fn send_bulk(self: &Arc<Self>, packets: Vec<Vec<u8>>) {
+-		if packets.is_empty() {
++		let bytes = packet_bytes(&packets);
++		if bytes == 0 {
+ 			return;
+ 		}
+ 		let mut outbox = self.outbox.lock();
++		if !outbox.accepts(bytes) {
++			return;
++		}
+ 		// Something already waits for room: the poller writes it, these
+ 		// packets included, as room comes. Otherwise they go out at once.
+ 		let idle = outbox.idle();
+-		for packet in packets {
++		for packet in packets.into_iter().filter(|packet| !packet.is_empty()) {
+ 			outbox.push_bulk(packet);
+ 		}
+ 		if !idle {
+diff -r stock/lib/term/src/pty/spawn.rs strict/lib/term/src/pty/spawn.rs
+--- stock/lib/term/src/pty/spawn.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/pty/spawn.rs	2026-12-30 21:34:17.786569956 -0800
+@@ -72,7 +72,11 @@
+ 	let (master, slave) =
+ 		open(command.cols, command.rows).map_err(|e| TermError::Open(e.to_string()))?;
+ 	enable_iutf8(&slave);
+-	let cwd = directory(command.cwd, command.env);
++	let cwd = if command.opened.is_some() {
++		command.cwd.to_path_buf()
++	} else {
++		directory(command.cwd, command.env)
++	};
+ 	let program = resolve(command.program, &cwd, command.env).map_err(failed)?;
+ 	let mut plan = Plan::new(command, &program, &cwd, &slave)
+ 		.map_err(|e| failed(format!("cannot prepare the program: {e}")))?;
+@@ -429,13 +433,14 @@
+ 	path:     CString,
+ 	/// `argv`, null-terminated, pointing into `strings`.
+ 	argv:     Vec<*const c_char>,
+-	/// `/bin/sh` running the file with the arguments, for a script without
+-	/// an interpreter line (`ENOEXEC`), as `execvp` does.
+-	script:   Vec<*const c_char>,
++	/// The `execvp`-style `/bin/sh` fallback on `ENOEXEC`, absent for
++	/// strict launches in an opened directory.
++	script:   Option<Vec<*const c_char>>,
+ 	/// `envp`, null-terminated, pointing into `strings`.
+ 	envp:     Vec<*const c_char>,
+ 	/// The working directory.
+ 	cwd:      CString,
++	opened:   Option<RawFd>,
+ 	/// The open-file limit to start the program with.
+ 	limit:    Option<libc::rlimit>,
+ 	/// The pseudoterminal's slave, inherited by the child.
+@@ -485,11 +490,13 @@
+ 			.map(|s| s.as_ptr())
+ 			.chain([null()])
+ 			.collect();
+-		let script = [c"/bin/sh".as_ptr(), path.as_ptr()]
+-			.into_iter()
+-			.chain(strings[1..args].iter().map(|s| s.as_ptr()))
+-			.chain([null()])
+-			.collect();
++		let script = command.opened.is_none().then(|| {
++			[c"/bin/sh".as_ptr(), path.as_ptr()]
++				.into_iter()
++				.chain(strings[1..args].iter().map(|s| s.as_ptr()))
++				.chain([null()])
++				.collect()
++		});
+ 		let envp = strings[args..]
+ 			.iter()
+ 			.map(|s| s.as_ptr())
+@@ -501,6 +508,7 @@
+ 			script,
+ 			envp,
+ 			cwd: CString::new(cwd.as_os_str().as_bytes())?,
++			opened: command.opened.map(|file| file.as_raw_fd()),
+ 			limit: limit(),
+ 			slave: slave.as_raw_fd(),
+ 			#[cfg(not(target_os = "linux"))]
+@@ -594,6 +602,14 @@
+ 		if libc::setsid() == -1 {
+ 			return Failure::now(Step::Session);
+ 		}
++		// Use the borrowed descriptor before replacing stdio or closing inherited
++		// files. A pathname swap can make even checked current_dir(path) enter
++		// the replacement directory. The parent holds the original through exec.
++		if let Some(fd) = plan.opened
++			&& libc::fchdir(fd) == -1
++		{
++			return Failure::now(Step::Directory);
++		}
+ 		let tty = plan.slave;
+ 		#[cfg(any(target_os = "linux", target_os = "android"))]
+ 		let controlling = libc::ioctl(tty, libc::TIOCSCTTY, 0);
+@@ -620,7 +636,7 @@
+ 		if let Err(failure) = close_inherited() {
+ 			return failure;
+ 		}
+-		if libc::chdir(plan.cwd.as_ptr()) == -1 {
++		if plan.opened.is_none() && libc::chdir(plan.cwd.as_ptr()) == -1 {
+ 			return Failure::now(Step::Directory);
+ 		}
+ 		if let Some(limit) = &plan.limit
+@@ -631,10 +647,14 @@
+ 		#[cfg(not(target_os = "linux"))]
+ 		close_descriptors(plan);
+ 		libc::execve(plan.path.as_ptr(), plan.argv.as_ptr(), plan.envp.as_ptr());
+-		if io::Error::last_os_error().raw_os_error() == Some(libc::ENOEXEC) {
+-			libc::execve(c"/bin/sh".as_ptr(), plan.script.as_ptr(), plan.envp.as_ptr());
++		let failure = Failure::now(Step::Exec);
++		if failure.errno == libc::ENOEXEC
++			&& let Some(script) = &plan.script
++		{
++			libc::execve(c"/bin/sh".as_ptr(), script.as_ptr(), plan.envp.as_ptr());
++			return Failure::now(Step::Exec);
+ 		}
+-		Failure::now(Step::Exec)
++		failure
+ 	}
+ }
+ 
+diff -r stock/lib/term/src/pty/tests.rs strict/lib/term/src/pty/tests.rs
+--- stock/lib/term/src/pty/tests.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/pty/tests.rs	2026-12-30 21:06:27.928279569 -0800
+@@ -474,6 +474,74 @@
+ }
+ 
+ #[test]
++fn input_backpressure_reports_a_full_pty_backlog() {
++	let script = "stty raw -echo; printf 'GO\\n'; exec sleep 10";
++	let mut term = Terminal::spawn_command(
++		"/bin/sh",
++		&["-c", script],
++		&std::env::temp_dir(),
++		80,
++		8,
++		stencil_thread::Wake::Noop,
++	)
++	.expect("spawn /bin/sh");
++	ready(&mut term);
++	let input = [b'x'; 4096];
++	term.set_input_limit(2 * input.len());
++	term.write(&input);
++	assert!(!term.take_input_overflow(), "the first write fits");
++	assert!(
++		(0..512).any(|_| {
++			term.write(&input);
++			term.take_input_overflow()
++		}),
++		"input should back up when the program never reads it"
++	);
++	assert!(!term.take_input_overflow(), "the indication clears when read");
++}
++
++#[test]
++fn input_backpressure_rejects_whole_raw_writes_pastes_and_replies() {
++	let mut term = echo_back("printf '\\033[?2004h';", 80);
++	ready(&mut term);
++	assert!(term.screen().bracketed_paste());
++	term.set_input_limit(14);
++	term.write(b"rejected raw input");
++	assert!(term.take_input_overflow());
++	term.paste("big", Vec::new());
++	assert!(term.take_input_overflow(), "the brackets count toward the limit");
++	term.send_bulk(vec![b"bulk first".to_vec(), b"bulk second".to_vec()]);
++	assert!(term.take_input_overflow(), "both clipboard packets must fit");
++	term.paste("ok", Vec::new());
++	assert!(!term.take_input_overflow());
++	assert!(wait_for_text(&mut term, "^[[200~ok^[[201~", Duration::from_secs(2)));
++
++	term.set_input_limit(1);
++	term.show(b"\x1b[6n");
++	assert!(wait_until(&mut term, Duration::from_secs(2), Terminal::take_input_overflow));
++	term.set_input_limit(3);
++	term.write(b"END");
++	assert!(wait_for_text(&mut term, "^[[200~ok^[[201~END", Duration::from_secs(2)));
++	let output = screen_text(&term);
++	assert!(!output.contains("reject"), "{output}");
++	assert!(!output.contains("big"), "{output}");
++	assert!(!output.contains("bulk"), "{output}");
++}
++
++#[test]
++fn input_backpressure_rejects_a_whole_paste_event() {
++	let mut term = echo_back("printf '\\033[?5522h';", 80);
++	ready(&mut term);
++	assert!(term.screen().paste_events());
++	term.set_input_limit(80);
++	term.paste("text", vec![("image/png".into(), vec![0x89])]);
++	assert!(term.take_input_overflow());
++	term.write(b"END");
++	assert!(wait_for_text(&mut term, "END", Duration::from_secs(2)));
++	assert!(!screen_text(&term).contains("5522"), "part of the event was sent");
++}
++
++#[test]
+ fn a_key_overtakes_a_clipboard_answer_the_program_has_no_room_for() {
+ 	let script = "stty raw -echo; printf 'GO\\n'; sleep 1; exec cat";
+ 	let mut term = Terminal::spawn_command(
+@@ -2428,6 +2496,37 @@
+ 
+ #[cfg(unix)]
+ #[test]
++fn input_backpressure_bounds_incomplete_answers() {
++	let file = format!("askpass-limit{}", std::process::id());
++	let question = br#"{"message":"Password:","type":"get_line","is_password":true}"#;
++	crate::kitten::fixtures::create(&file, 1, question, 32, 0o600);
++	let script = askpass_script(&file);
++	let mut term = Terminal::spawn_command(
++		"/bin/sh",
++		&["-c", &script],
++		&std::env::temp_dir(),
++		80,
++		5,
++		stencil_thread::Wake::Noop,
++	).unwrap();
++	assert!(wait_for_text(&mut term, "Password:", Duration::from_secs(10)));
++	term.set_input_limit(5);
++	term.write(b"ab");
++	term.paste("cd", Vec::new());
++	assert!(!term.take_input_overflow());
++	term.write(b"ef");
++	let rejected_write = term.take_input_overflow();
++	term.paste("gh", Vec::new());
++	let rejected_paste = term.take_input_overflow();
++	term.write(b"z\r");
++	let answer = crate::kitten::fixtures::answer(&file);
++	crate::kitten::fixtures::remove(&file);
++	assert!(rejected_write && rejected_paste);
++	assert_eq!(answer, (1, r#""abcdz""#.to_owned()));
++}
++
++#[cfg(unix)]
++#[test]
+ fn a_kitten_question_takes_the_typed_answer_and_the_program_the_rest() {
+ 	let file = format!("askpass-pty{}", std::process::id());
+ 	let question = br#"{"message":"Password:","type":"get_line","is_password":true}"#;
+@@ -2501,6 +2600,7 @@
+ 	let env = [("PATH".into(), "/usr/bin:/bin".into())];
+ 	let args = ["-c".to_owned(), "stty -a".to_owned()];
+ 	let out = short_program_output(&Spawn {
++		opened: None,
+ 		program: "/bin/sh",
+ 		args:    &args,
+ 		cwd:     &std::env::temp_dir(),
+diff -r stock/lib/term/src/pty/unix.rs strict/lib/term/src/pty/unix.rs
+--- stock/lib/term/src/pty/unix.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/pty/unix.rs	2026-12-30 21:34:17.822570739 -0800
+@@ -13,6 +13,15 @@
+ 
+ use super::{Spawn, TermError, port::Port, reader::Shared, spawn};
+ 
++/// How the local program ended.
++#[derive(Clone, Copy)]
++pub(super) enum Exit {
++	/// A normal exit with a code from the process.
++	Confirmed(i32),
++	/// A display code for a signal or an exit status we could not observe.
++	Unconfirmed(i32),
++}
++
+ /// A program on a local pseudoterminal.
+ pub(super) struct Local {
+ 	/// The pseudoterminal's master and what crosses it.
+@@ -22,8 +31,8 @@
+ 	/// The program: this process's child, or one another process handed
+ 	/// over.
+ 	pid:    libc::pid_t,
+-	/// Its exit code once reaped.
+-	status: Option<i32>,
++	/// Its exit status once reaped.
++	status: Option<Exit>,
+ }
+ 
+ impl Local {
+@@ -85,6 +94,7 @@
+ 	) -> Result<Self, TermError> {
+ 		stencil_os::fd::set_nonblocking(&master).map_err(|e| TermError::Io(e.to_string()))?;
+ 		let port = Port::new(master, Shared::new(wake), status.is_none().then_some(pid));
++		let status = status.map(Exit::Unconfirmed);
+ 		let local = Self { port, output: Vec::new(), pid, status };
+ 		local.port.read()?;
+ 		Ok(local)
+@@ -119,9 +129,21 @@
+ 		self.port.read()
+ 	}
+ 
++	pub(super) fn set_input_limit(&self, bytes: usize) {
++		self.port.set_input_limit(bytes);
++	}
++
++	pub(super) fn take_input_overflow(&self) -> bool {
++		self.port.take_input_overflow()
++	}
++
++	pub(super) fn accepts_input(&self, bytes: usize) -> bool {
++		self.port.accepts_input(bytes)
++	}
++
+ 	/// Writes `bytes` to the program (see [`Port::send`]).
+-	pub(super) fn send(&self, bytes: &[u8]) {
+-		self.port.send(bytes);
++	pub(super) fn send(&self, bytes: &[u8]) -> bool {
++		self.port.send(bytes)
+ 	}
+ 
+ 	/// Writes whole clipboard read answer packets, in order (see
+@@ -154,9 +176,19 @@
+ 		{
+ 			self.status = self.port.reap();
+ 		}
+-		self.status
++		self.status.map(|status| match status {
++			Exit::Confirmed(code) | Exit::Unconfirmed(code) => code,
++		})
+ 	}
+ 
++	/// The child's normal exit code, once reaped.
++	pub(super) const fn confirmed_exit_status(&self) -> Option<i32> {
++		match self.status {
++			Some(Exit::Confirmed(code)) => Some(code),
++			_ => None,
++		}
++	}
++
+ 	/// The program's process id.
+ 	pub(super) fn pid(&self) -> Option<u32> {
+ 		u32::try_from(self.pid).ok()
+diff -r stock/lib/term/src/pty/windows.rs strict/lib/term/src/pty/windows.rs
+--- stock/lib/term/src/pty/windows.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/pty/windows.rs	2026-12-30 21:17:38.701854911 -0800
+@@ -42,6 +42,7 @@
+ 
+ use super::{
+ 	Spawn, TermError, conpty, conpty_input, conpty_output,
++	input::writer::Queue,
+ 	reader::{self, Shared},
+ };
+ 
+@@ -55,7 +56,7 @@
+ 	/// Input to the program, written in order by its writer thread so a
+ 	/// program that stops reading never blocks the caller. Dropping it ends
+ 	/// the thread.
+-	input:   flume::Sender<Vec<u8>>,
++	input:   Queue,
+ 	/// The thread reading its output into the queue.
+ 	reader:  reader::Reader,
+ 	/// The previous pump's allocation, exchanged for the next output.
+@@ -77,7 +78,7 @@
+ 			.cwd
+ 			.to_str()
+ 			.and_then(stencil_os::path::legacy_windows);
+-		let cwd = legacy.as_deref().map_or(spawn.cwd, Path::new);
++		let cwd = if spawn.opened.is_some() { spawn.cwd } else { legacy.as_deref().map_or(spawn.cwd, Path::new) };
+ 		// The program inherits whether this process ignores Ctrl+C; one a
+ 		// launcher left ignoring it (a new process group, `start /b`) would
+ 		// make the pseudoconsole's Ctrl+C stop nothing here.
+@@ -117,18 +118,28 @@
+ 		&mut self.output
+ 	}
+ 
++	pub(super) fn set_input_limit(&self, bytes: usize) {
++		self.input.set_limit(bytes);
++	}
++
++	pub(super) fn take_input_overflow(&self) -> bool {
++		self.input.take_overflow()
++	}
++
++	pub(super) fn accepts_input(&self, bytes: usize) -> bool {
++		self.input.accepts(bytes)
++	}
++
+ 	/// Writes `bytes` to the program through its writer thread.
+-	pub(super) fn send(&self, bytes: &[u8]) {
+-		let _ = self.input.send(bytes.to_vec());
++	pub(super) fn send(&self, bytes: &[u8]) -> bool {
++		self.input.send(bytes)
+ 	}
+ 
+ 	/// Writes whole clipboard read answer packets, in order: the writer
+ 	/// thread queues them behind the input already queued, and later input
+ 	/// queues behind them, since `ConPTY` has one input stream.
+ 	pub(super) fn send_bulk(&self, packets: Vec<Vec<u8>>) {
+-		for packet in packets {
+-			self.send(&packet);
+-		}
++		self.input.send_bulk(packets);
+ 	}
+ 
+ 	/// Resizes the pseudoconsole to `cols`×`rows` cells (a pseudoconsole
+@@ -299,12 +310,11 @@
+ 	&words[..len]
+ }
+ 
+-/// Starts the thread writing a program's input to `writer`
+-/// ([`write_loop`]); the sender queues it.
+-fn start_writer(writer: impl Write + Send + 'static) -> Result<flume::Sender<Vec<u8>>, TermError> {
+-	let (input, queued) = flume::unbounded();
++/// Starts the thread writing a program's queued input to `writer`.
++fn start_writer(writer: impl Write + Send + 'static) -> Result<Queue, TermError> {
++	let (input, queued) = Queue::new();
+ 	Builder::new("stencil-pty-writer", Qos::User)
+-		.spawn(move || write_loop(writer, &queued))
++		.spawn(move || queued.write_to(writer))
+ 		.map_err(|e| {
+ 			tracing::warn!(error = %e, "cannot start pty writer");
+ 			TermError::Io(e.to_string())
+@@ -312,25 +322,6 @@
+ 	Ok(input)
+ }
+ 
+-/// Writes each queued input to `writer` in order until the terminal drops
+-/// its sender or a write fails (the program is gone; the bytes are
+-/// dropped).
+-fn write_loop(mut writer: impl Write + Send + 'static, queued: &flume::Receiver<Vec<u8>>) {
+-	tracing::debug!("pty writer started");
+-	while let Ok(bytes) = queued.recv() {
+-		let _span = tracing::trace_span!("pty_write", bytes = bytes.len()).entered();
+-		if let Err(e) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+-			if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) {
+-				tracing::debug!(error = %e, "pty input closed");
+-			} else {
+-				tracing::warn!(error = %e, "pty writer exited after a write failure");
+-			}
+-			return;
+-		}
+-	}
+-	tracing::debug!("pty writer stopped");
+-}
+-
+ /// Starts a thread that calls `wake` once `process` exits.
+ ///
+ /// # Errors
+diff -r stock/lib/term/src/pty.rs strict/lib/term/src/pty.rs
+--- stock/lib/term/src/pty.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/pty.rs	2026-12-30 21:34:17.837571065 -0800
+@@ -32,6 +32,8 @@
+ mod conpty_output;
+ #[cfg(native)]
+ pub(crate) mod env;
++#[cfg(native)]
++mod input;
+ mod parse;
+ #[cfg(unix)]
+ mod poller;
+@@ -582,6 +584,8 @@
+ 	pub(crate) args:    &'a [String],
+ 	/// The working directory.
+ 	pub(crate) cwd:     &'a Path,
++	/// Bind an approved directory, not its potentially replaced name.
++	pub(crate) opened: Option<&'a std::fs::File>,
+ 	/// The whole environment.
+ 	pub(crate) env:     &'a [(OsString, OsString)],
+ 	/// The initial width in cells.
+@@ -792,9 +796,21 @@
+ 	/// When the pseudoterminal, the program or the reader thread cannot start.
+ 	#[cfg(native)]
+ 	pub fn spawn_with(options: SpawnOptions<'_>, wake: Wake) -> Result<Self, TermError> {
+-		Self::open(options, wake)
++		Self::open(options, wake, None)
+ 	}
+ 
++	/// Starts a program in an already opened directory. The path in `options`
++	/// supplies PWD. On Windows the caller must pin the absolute directory
++	/// path and its ancestors for the duration of the call. Use an absolute program.
++	/// On Unix an execution format error is not retried through a shell.
++	///
++	/// # Errors
++	/// As for `spawn_with`; a failed directory change never falls back to HOME.
++	#[cfg(native)]
++	pub fn spawn_in(options: SpawnOptions<'_>, wake: Wake, opened: &std::fs::File) -> Result<Self, TermError> {
++		Self::open(options, wake, Some(opened))
++	}
++
+ 	/// The pseudoterminal's controlling side's file descriptor, which a
+ 	/// process handing its programs over keeps open across `exec`
+ 	/// ([`Terminal::adopt`]); `None` for remote terminals.
+@@ -852,7 +868,7 @@
+ 	/// in the background, runs `wake` when it arrives or the pseudoterminal
+ 	/// closes, and again when an exit becomes reportable after the output ends.
+ 	#[cfg(native)]
+-	fn open(options: SpawnOptions<'_>, wake: Wake) -> Result<Self, TermError> {
++	fn open(options: SpawnOptions<'_>, wake: Wake, opened: Option<&std::fs::File>) -> Result<Self, TermError> {
+ 		let SpawnOptions {
+ 			program,
+ 			args,
+@@ -889,7 +905,7 @@
+ 			},
+ 			None => (program, args),
+ 		};
+-		let spawn = Spawn { program, args: &args, cwd, env: env.entries(), cols, rows };
++		let spawn = Spawn { program, args: &args, cwd, env: env.entries(), cols, rows, opened };
+ 		let local = Local::spawn(&spawn, wake)?;
+ 		let mut screen = Screen::with_config(cols, rows, config);
+ 		#[cfg(windows)]
+@@ -1053,7 +1069,9 @@
+ 		}
+ 		for input in self.held.take().unwrap_or_default() {
+ 			match input {
+-				Held::Keys(bytes) => self.send(&bytes),
++				Held::Keys(bytes) => {
++					self.send(&bytes);
++				},
+ 				Held::Paste(text, flavors) => self.paste(&text, flavors),
+ 			}
+ 		}
+@@ -1304,6 +1322,38 @@
+ 		self.deferred = input;
+ 	}
+ 
++	/// Caps the input waiting on this local pseudoterminal, in bytes.
++	///
++	/// The default is unlimited. Set the cap before submitting input:
++	/// bytes already accepted are not discarded if the cap is lowered.
++	/// Each submission must fit alongside the waiting bytes in full, even
++	/// when the pseudoterminal could take part of it immediately. This
++	/// includes automatic terminal replies and the escape codes framing a
++	/// paste and any unfinished kitten answer. Rejections are reported
++	/// by [`Self::take_input_overflow`].
++	/// This does not limit input redirected away from the pseudoterminal,
++	/// including remote links, input held for the first prompt, or the
++	/// embedder's handover queue.
++	pub fn set_input_limit(&mut self, max_bytes: usize) {
++		#[cfg(native)]
++		if let Backend::Pty(local) = &self.backend {
++			local.set_input_limit(max_bytes);
++		}
++		#[cfg(wasm)]
++		let _ = max_bytes;
++	}
++
++	/// Reports and clears whether any input to the local pseudoterminal was
++	/// rejected for lack of space. Always false on remote terminals.
++	#[must_use]
++	pub fn take_input_overflow(&mut self) -> bool {
++		#[cfg(native)]
++		if let Backend::Pty(local) = &self.backend {
++			return local.take_input_overflow();
++		}
++		false
++	}
++
+ 	/// Writes raw input and returns the viewport to the live screen. Writes to
+ 	/// an exited program are dropped. While the terminal asks a question for
+ 	/// `kitten ssh` (a password, say), input answers it instead of reaching
+@@ -1323,8 +1373,9 @@
+ 		}
+ 		// An Enter on an empty native prompt shows the next prompt's bar as
+ 		// soon as the shell accepts it.
+-		self.state.screen_mut().prompt_bar_keys(bytes);
+-		self.send(bytes);
++		if self.send(bytes) {
++			self.state.screen_mut().prompt_bar_keys(bytes);
++		}
+ 	}
+ 
+ 	/// Pastes `text` into the program from the clipboard, with the
+@@ -1370,17 +1421,26 @@
+ 			self.write(text.as_bytes());
+ 			return;
+ 		}
+-		if self.screen().paste_events() {
+-			let data = paste_data(text, flavors);
+-			let password = one_time_password();
+-			for packet in
+-				self
+-					.state
+-					.screen_mut()
+-					.paste_event(crate::ClipboardTarget::Clipboard, data, &password)
+-			{
+-				self.send(&packet);
+-			}
++		#[cfg(native)]
++		if self.screen().paste_events()
++			&& let Backend::Pty(local) = &self.backend
++		{
++			self.state.screen_mut().offer_paste_event(
++				crate::ClipboardTarget::Clipboard,
++				paste_data(text, flavors),
++				&one_time_password(),
++				|packets| {
++					// This terminal is the only input producer. Between
++					// this check and the sends, the backlog can only shrink.
++					if !local.accepts_input(input::packet_bytes(&packets)) {
++						return false;
++					}
++					for packet in packets {
++						local.send(&packet);
++					}
++					true
++				},
++			);
+ 			return;
+ 		}
+ 		let bytes = crate::encode_paste(text, self.screen().bracketed_paste());
+@@ -1744,6 +1804,21 @@
+ 		}
+ 	}
+ 
++	/// The local child's exit code once its preceding output has been pumped,
++	/// without a fallback code for Unix signal termination, an unobserved
++	/// exit after adoption, or a remote terminal.
++	#[cfg(native)]
++	pub fn confirmed_exit_status(&mut self) -> Option<i32> {
++		self.exit_status()?;
++		match &self.backend {
++			#[cfg(unix)]
++			Backend::Pty(local) => local.confirmed_exit_status(),
++			#[cfg(windows)]
++			Backend::Pty(_) => self.status,
++			Backend::Remote { .. } => None,
++		}
++	}
++
+ 	/// The title the program set (OSC 0/2).
+ 	#[must_use]
+ 	pub fn title(&self) -> &str {
+@@ -1922,7 +1997,9 @@
+ 			use crate::kitten::Request;
+ 			for request in requests {
+ 				match request {
+-					Request::Ssh(payload) => self.send(&crate::kitten::ssh_data(&payload)),
++					Request::Ssh(payload) => {
++						self.send(&crate::kitten::ssh_data(&payload));
++					},
+ 					Request::Echo(payload) => {
+ 						if let Some(digits) = crate::kitten::echo(&payload) {
+ 							self.send(&digits);
+@@ -1973,6 +2050,15 @@
+ 			self.asking = None;
+ 			return false;
+ 		}
++		// Reserve the maximum growth before accepting any of this edit.
++		// Erase, cancel and submit remain usable when the answer is full.
++		let growth = bytes.iter().filter(|&&b| b >= 0x20 && b != 0x7f).count();
++		if growth != 0
++			&& let Backend::Pty(local) = &self.backend
++			&& !local.accepts_input(ask.retained_bytes().saturating_add(growth))
++		{
++			return true;
++		}
+ 		let mut show = Vec::new();
+ 		if let Some(outcome) = ask.input(bytes, &mut show) {
+ 			if let Some(ask) = self.asking.take() {
+@@ -2056,13 +2142,16 @@
+ 		}
+ 	}
+ 
+-	/// Writes `bytes` to the program. Failure means it has gone away, which
+-	/// [`Terminal::exit_status`] reports, so the bytes are dropped.
+-	fn send(&mut self, bytes: &[u8]) {
++	/// Writes `bytes` to the program. Returns false when the input limit
++	/// rejects them. An I/O failure is reported by [`Terminal::exit_status`].
++	fn send(&mut self, bytes: &[u8]) -> bool {
+ 		match &mut self.backend {
+ 			#[cfg(native)]
+ 			Backend::Pty(local) => local.send(bytes),
+-			Backend::Remote { link, .. } => link.write(bytes),
++			Backend::Remote { link, .. } => {
++				link.write(bytes);
++				true
++			},
+ 		}
+ 	}
+ 
+@@ -2314,6 +2403,7 @@
+ /// What a paste event announces ([`Terminal::paste`]): `text` as
+ /// `text/plain` first, then `flavors`; an empty text only when nothing else
+ /// is there (an empty paste still tells the program one came).
++#[cfg(native)]
+ fn paste_data(text: &str, flavors: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+ 	if text.is_empty() && !flavors.is_empty() {
+ 		return flavors;
+@@ -2326,15 +2416,14 @@
+ 
+ /// A fresh one-time password for a paste event, as the OSC 5522 protocol
+ /// requires (kitty uses a UUID). 64 bits of hashed, per-process-seeded
+-/// entropy are enough for a grant that is also tied to the window (wasm32
+-/// has no process id; the random keys and the clock still differ).
++/// entropy are enough for a grant that is also tied to the window.
++#[cfg(native)]
+ fn one_time_password() -> String {
+ 	use std::hash::{BuildHasher, Hasher};
+ 
+ 	static COUNTER: AtomicU64 = AtomicU64::new(0);
+ 	let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+ 	hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+-	#[cfg(native)]
+ 	hasher.write_u32(std::process::id());
+ 	hasher.write_u128(
+ 		web_time::SystemTime::now()
+diff -r stock/lib/term/src/screen/embedder.rs strict/lib/term/src/screen/embedder.rs
+--- stock/lib/term/src/screen/embedder.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/screen/embedder.rs	2026-12-30 20:54:16.416403827 -0800
+@@ -184,15 +184,33 @@
+ 		data: Vec<(String, Vec<u8>)>,
+ 		one_time_password: &str,
+ 	) -> Vec<Vec<u8>> {
+-		self
+-			.host
+-			.clipboard
+-			.paste_event(target, data, one_time_password)
+-			.into_iter()
+-			.map(|payload| super::osc::frame_reply(false, &payload))
+-			.collect()
++		let mut packets = Vec::new();
++		self.offer_paste_event(target, data, one_time_password, |offered| {
++			packets = offered;
++			true
++		});
++		packets
+ 	}
+ 
++	/// Offers a framed paste announcement. The clipboard keeps the data only
++	/// if the caller accepts the announcement.
++	pub(crate) fn offer_paste_event(
++		&mut self,
++		target: ClipboardTarget,
++		data: Vec<(String, Vec<u8>)>,
++		one_time_password: &str,
++		offer: impl FnOnce(Vec<Vec<u8>>) -> bool,
++	) {
++		self.host.clipboard.paste_event(target, data, one_time_password, |packets| {
++			offer(
++				packets
++					.into_iter()
++					.map(|payload| super::osc::frame_reply(false, &payload))
++					.collect(),
++			)
++		});
++	}
++
+ 	/// Whether the program accepts drops (`OSC 72` `t=a`): the embedder only
+ 	/// needs to register the window as a drop target while this holds.
+ 	#[must_use]
+diff -r stock/lib/term/src/shell.rs strict/lib/term/src/shell.rs
+--- stock/lib/term/src/shell.rs	2026-12-20 14:18:27.000000000 -0800
++++ strict/lib/term/src/shell.rs	2026-12-30 21:17:38.709855085 -0800
+@@ -932,6 +932,7 @@
+ 		env.set(FLAGS, flags);
+ 		assert!(inject(shell, &mut args, &mut env, integration), "{shell} is integrated");
+ 		let command = crate::pty::Spawn {
++			opened: None,
+ 			program: shell,
+ 			args: &args,
+ 			cwd,
+@@ -3136,6 +3137,7 @@
+ 			}
+ 		}
+ 		let command = crate::pty::Spawn {
++			opened: None,
+ 			program: "/bin/sh",
+ 			args: &args[2..],
+ 			cwd,

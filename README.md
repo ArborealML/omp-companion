@@ -1,10 +1,21 @@
 # omp-companion
 
-Cross-platform companion app and local host control plane for driving live **Oh My Pi (OMP)** sessions over **Tailscale**, with reliable mobile notifications (starting with Android) and portability to **Android, iOS, Desktop, and Web**.
+This repository contains [Arbalest Hub](hub/) and the [shared Rust code](core/) for Arbalest 0.2.83. The hub connects clients to local Oh My Pi (OMP) sessions. The desktop app and the CLI are separate programs. The architecture and handoff notes describe the original proposal.
 
-> **Status:** Repository initialized with verified OMP 19.8.2 protocol research, architecture notes ([ARCHITECTURE.md](./ARCHITECTURE.md)), and an agent handoff brief ([HANDOFF.md](./HANDOFF.md)). Implementation is ready to be picked up in a dedicated session after final UI framework selection (**Flutter** vs. **Avalonia**).
+## Build the hub
 
-## Goals
+Install Git, rustup and a C/C++ toolchain. On Windows, install Visual Studio Build Tools with Desktop development with C++ and use Git Bash. From the repository root, run:
+
+```sh
+sh bootstrap.sh
+cargo build --locked -p omp-hub
+```
+
+The script fetches a pinned [Tern](https://github.com/stencil-hq/tern) revision and applies the terminal patch. See the [Tern license](tern-LICENSE). Run the script again after `cargo clean`.
+
+On Windows, the build produces `target/debug/omp-hub.exe`. Run `cargo test --locked -p omp-core --test windows_host` for the Windows host checks. Submit fixes against `main`. Include the failing command and the result after the fix. Do not post tokens or private session data.
+
+## Original project goals
 
 - **Live session driving over Tailscale:** Attach to already-running interactive OMP terminal/tmux sessions on a Linux host without killing or replacing the terminal view — read streaming transcripts, tool calls, diffs, Mermaid diagrams, and images; send prompts and interrupts; manage subagents (Agent Hub); and answer interactive `ask` questions, escalated tool approvals, and plan reviews.
 - **Reliable Android notifications (per-session configurable):** Immediate push/local notifications when OMP stops or waits on the operator:
