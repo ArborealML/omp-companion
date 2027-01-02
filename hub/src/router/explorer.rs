@@ -20,6 +20,7 @@ fn error(message: &str) -> Reply {
 const UNAVAILABLE: &str =
     "This workspace is unavailable. Check the approved workspaces on the hub.";
 const EDITS: &str = "Edit history is unavailable. Open a live session with the latest Arbalest CLI.";
+const TASK_UNAVAILABLE: &str = "This file is unavailable in the requesting chat. Refresh the task or ask for a new copy.";
 
 impl Hub {
     pub(super) fn explore(
@@ -113,6 +114,14 @@ impl Hub {
             return reject(self, "Explorer is busy. Refresh to try again.");
         };
         let selection = client.selection;
+        let document = if let Query::TaskFile { task, revision, path } = &query {
+            let Some(journal) = self.task_journal(peer, &project, &id, task, *revision, path) else {
+                return reject(self, TASK_UNAVAILABLE);
+            };
+            Some((journal.to_owned(), id.clone()))
+        } else {
+            None
+        };
         let mut scope = None;
         let mut evidence = None;
         if let Query::Changes { path, record } = &query {
@@ -168,25 +177,32 @@ impl Hub {
             let client_request = request.clone();
             let worker = tokio::task::spawn_blocking(move || {
                 let _slot = slot;
-                let reply = execute(&manager, &project, query, reply);
-                encode(&Server::Explorer {
-                    request: client_request,
-                    reply,
-                })
+                let (reply, check) = match (document, query) {
+                    (Some((journal, session)), Query::TaskFile { task, revision, path }) => {
+                        let read = TaskRead { manager, project, task, revision, path, journal };
+                        (read.open(&session), Some(read))
+                    }
+                    (_, query) => (execute(&manager, &project, query, reply), None),
+                };
+                (encode(&Server::Explorer { request: client_request, reply }), check)
             });
             // The worker keeps the slot even if the filesystem blocks beyond our deadline.
             let result = tokio::time::timeout(Duration::from_secs(15), worker).await;
             let Some(hub) = weak.upgrade() else { return };
             let mut hub = hub.borrow_mut();
             let same_owner = scope.is_none() || hub.file_scope(&id) == scope;
+            let current = match &result {
+                Ok(Ok((_, Some(read)))) => read.current(&hub, peer, &id),
+                _ => true,
+            };
             let Some(client) = hub.peers.get_mut(&peer) else {
                 return;
             };
             client.exploring = None;
             if client.paired_authorized() {
                 let frame = match result {
-                    Ok(Ok(frame))
-                        if same_owner
+                    Ok(Ok((frame, _)))
+                        if current && same_owner
                             && client.selection == selection
                             && (scope.is_none()
                                 || (!client.loading_chat
@@ -205,6 +221,40 @@ impl Hub {
     }
 }
 
+struct TaskRead {
+    manager: Arc<Manager>,
+    project: String,
+    task: String,
+    revision: u64,
+    path: String,
+    journal: PathBuf,
+}
+
+impl TaskRead {
+    fn current(&self, hub: &Hub, peer: PeerId, id: &str) -> bool {
+        hub.manager.as_ref().is_some_and(|m| m.same_workspace(&self.manager, &self.project))
+            && hub.task_journal(peer, &self.project, id, &self.task, self.revision, &self.path)
+                == Some(self.journal.as_path())
+    }
+
+    fn open(&self, id: &str) -> Reply {
+        let Some(relative) = files::task_document(&self.path) else {
+            return error(TASK_UNAVAILABLE);
+        };
+        if self.manager.revision(&self.project, id, &self.journal).is_none() {
+            return error(TASK_UNAVAILABLE);
+        }
+        let Some(root) = files::open_root(&self.journal.with_extension("").join("local")) else {
+            return error(TASK_UNAVAILABLE);
+        };
+        let mut reply = tree::open(&root, &relative);
+        if let Reply::File { path, .. } = &mut reply {
+            path.clone_from(&self.path);
+        }
+        reply
+    }
+}
+
 fn execute(manager: &Manager, project: &str, query: Query, evidence: Option<Reply>) -> Reply {
     let Some(dir) = manager.workspace(project) else {
         return error(UNAVAILABLE);
@@ -217,6 +267,7 @@ fn execute(manager: &Manager, project: &str, query: Query, evidence: Option<Repl
         } => tree::list(&dir, &folder, offset),
         Query::Find { query, offset } => tree::find(&dir, &query, offset),
         Query::Open { path } => tree::open(&dir, &path),
+        Query::TaskFile { .. } => error(TASK_UNAVAILABLE),
         Query::Git { scope, path } => {
             crate::git_review::review(root, &dir, &scope, path.as_deref())
         }

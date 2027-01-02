@@ -53,6 +53,64 @@ pub(super) struct Tasks {
     delegations: HashMap<String, delegate::Dispatch>,
 }
 
+/// Only the last detail sent to this paired reader, never a list, a draft or a
+/// client-supplied brief. Re-check the committed revision even after the read.
+pub(super) struct TaskFiles {
+    task: String,
+    revision: u64,
+    links: HashSet<String>,
+}
+
+impl TaskFiles {
+    fn from_detail(item: &Assignment) -> Option<Self> {
+        let brief = &item.brief;
+        let links: HashSet<_> = [
+            &brief.why, &brief.instructions, &brief.findings, &brief.blocked,
+            &brief.recommendation, &brief.revision,
+        ]
+        .into_iter()
+        .chain(&brief.resources)
+        .filter(|text| text.contains("local://"))
+        .flat_map(|text| omp_core::handoffs::links::candidates(text)
+            .map(move |(range, _)| &text[range]))
+        .filter(|target| omp_core::files::task_document(target).is_some())
+        .map(str::to_owned)
+        .collect();
+        (!links.is_empty()).then(|| Self {
+            task: item.id.clone(),
+            revision: item.revision,
+            links,
+        })
+    }
+}
+
+impl Hub {
+    pub(super) fn task_journal(
+        &self,
+        peer: PeerId,
+        project: &str,
+        id: &str,
+        task: &str,
+        revision: u64,
+        path: &str,
+    ) -> Option<&Path> {
+        let client = self.peers.get(&peer)?;
+        let files = client.task_files.as_ref()?;
+        let summary = self.tasks.items.get(task)?;
+        let manager = self.manager.as_ref()?;
+        if !client.paired_authorized()
+            || files.task != task || files.revision != revision || !files.links.contains(path)
+            || !summary.agent || summary.item.revision != revision
+            || summary.item.session != id || summary.item.project != project
+            || !summary.visible(manager)
+        {
+            return None;
+        }
+        let session = self.upload_session(id)?;
+        (session.project == project).then_some(session.path.as_path())
+    }
+}
+
 impl Tasks {
     fn session<'a>(&'a self, job: &'a Mutation) -> Option<&'a str> {
         match job {
@@ -533,6 +591,12 @@ impl Hub {
                 );
             }
         } else if peer.paired_authorized() {
+            if let Some(item) = &mut event.detail {
+                peer.task_files = self.tasks.items.get(&item.id)
+                    .filter(|summary| summary.agent)
+                    .and_then(|_| TaskFiles::from_detail(item));
+                item.task_files = peer.task_files.is_some();
+            }
             peer.send(encode(&Server::Handoffs {
                 request: job.request.clone(),
                 event,

@@ -123,6 +123,9 @@ pub struct Tool {
     pub failed: bool,
     pub target: String,
     pub intent: String,
+    /// Counterpart recorded at IRC delivery. Never infer a session from a process ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
     #[serde(rename = "todoOp", skip_serializing_if = "Option::is_none")]
     pub todo_op: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2742,6 +2745,8 @@ fn render(
                             id: string(message, "toolCallId").into(),
                             name: string(message, "toolName").into(),
                             failed: message["isError"] == true,
+                            chat: (message["toolName"] == "write" && message["isError"] != true)
+                                .then(|| irc_chat(message)).flatten(),
                             todo_op,
                             started,
                             handoff: handoff_result(
@@ -3131,6 +3136,10 @@ fn render_assistant(
     reasoning.push_dialogue(out, text, timestamp);
 }
 
+fn irc_chat(message: &Value) -> Option<String> {
+    message["details"]["chat"].as_str().filter(|id| valid_entry_id(id)).map(str::to_owned)
+}
+
 fn render_custom(message: &Value, out: &mut Vec<Message>, images: &mut SavedImages) {
     if message["customType"] == "companion-owner-result"
         && let Some(request) = handoff_request(&message["details"])
@@ -3159,7 +3168,14 @@ fn render_custom(message: &Value, out: &mut Vec<Message>, images: &mut SavedImag
         push(out, "user", prompt);
     } else if message["display"] == true {
         let content = &message["content"];
+        let index = out.len();
         push(out, "custom", content_text(content));
+        if message["customType"] == "irc:incoming"
+            && let Some(chat) = irc_chat(message)
+            && let Some(row) = out.get_mut(index)
+        {
+            row.tool = Some(Tool { name: "irc".into(), chat: Some(chat), ..Tool::default() });
+        }
         images.append(out, content);
     }
 }
@@ -4028,6 +4044,22 @@ mod tests {
                 ("assistant", "Ready")
             ]
         );
+    }
+
+    #[test]
+    fn saved_irc_links_use_only_delivered_counterparts() {
+        let rows = transcript(r#"
+{"type":"custom_message","id":"a","parentId":null,"customType":"irc:incoming","display":true,"content":"From 123","details":{"chat":"source_1"}}
+{"type":"message","id":"b","parentId":"a","message":{"role":"toolResult","toolName":"write","content":"Delivered","details":{"chat":"dest-2"}}}
+{"type":"message","id":"c","parentId":"b","message":{"role":"toolResult","toolName":"write","isError":true,"content":"Failed","details":{"chat":"wrong"}}}
+{"type":"custom_message","id":"d","parentId":"c","customType":"irc:incoming","display":true,"content":"From 456","details":{"chat":"wrong?body=text"}}"#);
+        let wire = serde_json::to_value(&rows).unwrap();
+        assert_eq!(wire[0]["tool"]["name"], "irc");
+        assert_eq!(wire[0]["tool"]["chat"], "source_1");
+        assert_eq!(wire[1]["tool"]["chat"], "dest-2");
+        assert_eq!(rows.len(), 4);
+        assert!(wire[2]["tool"]["chat"].is_null() && wire[3]["tool"].is_null());
+        assert_eq!(serde_json::from_value::<Vec<Message>>(wire).unwrap(), rows);
     }
 
     #[test]

@@ -16,6 +16,12 @@ pub enum Query {
     Open {
         path: String,
     },
+    /// Only an exact local:// reference from the task detail sent to this reader.
+    TaskFile {
+        task: String,
+        revision: u64,
+        path: String,
+    },
     Changes {
         path: Option<String>,
         record: Option<String>,

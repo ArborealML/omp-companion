@@ -70,6 +70,7 @@ struct Peer {
     device: Option<(String, String)>,
     overview_requested: bool,
     task_subscription: bool,
+    task_files: Option<handoffs::TaskFiles>,
     overview: Option<Overview>,
     tx: Option<Sender<Utf8Bytes>>,
     selected: Option<String>,
@@ -794,6 +795,7 @@ impl Hub {
                 device,
                 overview_requested: false,
                 task_subscription: false,
+                task_files: None,
                 overview: None,
                 tx: Some(tx),
                 selected: None,
@@ -6856,6 +6858,110 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
             .join(uri.strip_prefix("local://").unwrap());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_files_require_the_paired_detail_exact_link_and_current_revision() {
+        use omp_core::{
+            explorer::{Query, Reply},
+            handoffs::{Action, Brief, Kind},
+        };
+        LocalSet::new().run_until(async {
+            let fixture = FileFixture::new();
+            let (hub, journal) = attachment_hub(&fixture, false, &[]);
+            let project = fixture.workspace().to_str().unwrap().to_owned();
+            hub.borrow_mut().start_handoffs(&fixture.0.join("tasks.db")).unwrap();
+            put_attachment(&journal, "local://plan.md", b"plan");
+            put_attachment(&journal, "local://v2/change log.md", b"changes");
+            put_attachment(&journal, "local://neighbor.md", b"not shared");
+            fixture.put("plan.md");
+            let (tx, mut owner) = mpsc::channel(16);
+            let bridge = hub.borrow_mut().join(Role::Bridge, tx);
+            let mut live = state();
+            live.branch = "main".into();
+            live.session.project.clone_from(&project);
+            file_state(&mut hub.borrow_mut(), bridge, &live, None);
+            let (tx, mut frames) = mpsc::channel(32);
+            let (_revoke, token) = watch::channel(());
+            let peer = hub.borrow_mut().join_socket(Role::Client, tx, Some(token), None);
+            file_response(&mut frames, "type", "list").await;
+            let (tx, mut unpaired) = mpsc::channel(16);
+            let other = hub.borrow_mut().join(Role::Client, tx);
+            file_response(&mut unpaired, "type", "list").await;
+
+            let brief = Brief {
+                kind: Kind::Review, title: "Review notes".into(),
+                why: "Owner review".into(), findings: "Ready".into(),
+                instructions: "Check changes".into(), blocked: "Publication".into(),
+                revision: "Draft: local://plan.md (second pass)".into(),
+                resources: vec!["[Changes](local://v2/change%20log.md)".into()],
+                ..Default::default()
+            };
+            let agent = |request: &str, action: Action| {
+                assert!(hub.borrow_mut().receive(bridge, &encode(&Server::Owner {
+                    id: "a".into(), branch: "main".into(), request: request.into(),
+                    run: "review-run".into(), action,
+                })));
+            };
+            let response = async |rx: &mut mpsc::Receiver<Utf8Bytes>, request: &str| {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let value: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+                        if value["request"] == request {
+                            assert!(value["event"]["error"].is_null(), "{value}");
+                            break value["event"]["detail"]["id"].as_str().unwrap().to_owned();
+                        }
+                    }
+                }).await.unwrap()
+            };
+            agent("create", Action { op: "create".into(), brief: Some(brief.clone()), ..Default::default() });
+            let task = response(&mut owner, "create").await;
+            let request = |who, session: &str, revision, path: &str| {
+                send_client(&mut hub.borrow_mut(), who, Client::Explorer {
+                    request: "preview".into(), id: session.into(), project: project.clone(),
+                    branch: String::new(), download: false,
+                    query: Query::TaskFile { task: task.clone(), revision, path: path.into() },
+                });
+            };
+            let preview = async |rx: &mut mpsc::Receiver<Utf8Bytes>| {
+                let Server::Explorer { reply, .. } = file_response(rx, "request", "preview").await else {
+                    panic!("expected document response");
+                };
+                reply
+            };
+            request(peer, "a", 1, "local://plan.md");
+            assert!(matches!(preview(&mut frames).await, Reply::Error { .. }));
+            send_client(&mut hub.borrow_mut(), peer, Client::Handoffs {
+                request: "get".into(),
+                action: Action { op: "get".into(), id: task.clone(), ..Default::default() },
+            });
+            assert!(matches!(file_response(&mut frames, "request", "get").await,
+                Server::Handoffs { event, .. } if event.detail.as_ref().unwrap().task_files));
+            request(other, "a", 1, "local://plan.md");
+            assert!(matches!(preview(&mut unpaired).await, Reply::Error { .. }));
+            for (session, revision, path) in [
+                ("b", 1, "local://plan.md"), ("a", 2, "local://plan.md"),
+                ("a", 1, "local://neighbor.md"), ("a", 1, "local://%70lan.md"),
+            ] {
+                request(peer, session, revision, path);
+                assert!(matches!(preview(&mut frames).await, Reply::Error { .. }));
+            }
+            for (uri, expected) in [("local://plan.md", "cGxhbg=="), ("local://v2/change%20log.md", "Y2hhbmdlcw==")] {
+                request(peer, "a", 1, uri);
+                assert!(matches!(preview(&mut frames).await,
+                    Reply::File { path, data, .. } if path == uri && data == expected));
+            }
+            assert!(hub.borrow().peers[&peer].selected.is_none());
+            agent("revise", Action {
+                op: "update".into(), id: task.clone(), version: 1,
+                brief: Some(Brief { revision: "New revision".into(), ..brief }),
+                reply: Some(omp_core::handoffs::Reply { text: "Updated".into(), ..Default::default() }),
+                ..Default::default()
+            });
+            assert_eq!(response(&mut owner, "revise").await, task);
+            request(peer, "a", 1, "local://plan.md");
+            assert!(matches!(preview(&mut frames).await, Reply::Error { .. }));
+        }).await;
     }
 
     #[tokio::test]

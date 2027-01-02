@@ -2,6 +2,8 @@
 use crate::protocol::Upload;
 use serde::{Deserialize, Serialize};
 
+pub mod links;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -112,6 +114,9 @@ pub struct Assignment {
     pub history: Vec<Entry>,
     pub draft: Reply,
     pub draft_revision: u64,
+    /// Advertised only on paired details with authorized session documents.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub task_files: bool,
 }
 
 impl Assignment {

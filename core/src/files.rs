@@ -95,6 +95,16 @@ pub fn target(root: &Path, raw: &str) -> Option<RelativePath> {
     normalize(root, raw, true).map(|path| RelativePath(path.into_owned()))
 }
 
+/// Syntax only. The hub must separately authorize the exact URI and originating journal.
+pub fn task_document(raw: &str) -> Option<Cow<'_, str>> {
+    let relative = raw.strip_prefix("local://")?;
+    if relative.starts_with('/') || relative.contains(['?', '\\']) {
+        return None;
+    }
+    let path = path_from_target(relative, true)?;
+    (path.len() <= MAX_PATH_BYTES && path.split('/').all(safe_part)).then_some(path)
+}
+
 /// Decode an explicit share marker to a portable absolute folder, without
 /// resolving it on the viewing device or opening it on the host.
 pub fn share_folder(raw: &str) -> Option<String> {
@@ -812,6 +822,25 @@ mod tests {
         ] {
             let prompt = format!("Attached files:\n{first}\n{invalid}\n");
             assert!(sent_attachments(&prompt).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn task_documents_decode_once_and_stay_below_the_session_root() {
+        for (uri, expected) in [
+            ("local://Plan.md", "Plan.md"),
+            ("local://v2/Review%20notes.md:4-8", "v2/Review notes.md"),
+            ("local://notes%2520old.md#L4", "notes%20old.md"),
+        ] {
+            assert_eq!(task_document(uri).as_deref(), Some(expected));
+        }
+        for uri in [
+            "local://", "local:///etc/file", "local://../other", "local://x/%2e%2e/y",
+            "local://%2fetc/file", "local://x%5cy", "local://bad%zz", "local://.env",
+            "local://.local/team/private", "local://a/secret.key", "local://C:/file",
+            "file:///etc/file", "local://a.md?query", "local://a%00.md",
+        ] {
+            assert_eq!(task_document(uri), None, "{uri}");
         }
     }
 
