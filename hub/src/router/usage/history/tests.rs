@@ -64,6 +64,29 @@ fn native_resets_refills_outages_and_home_loss_do_not_join_curves() {
 }
 
 #[test]
+fn badge_counts_each_reporting_account_once_and_expires_at_the_first_reset() {
+    let now = 6 * MINUTE;
+    let mut a = report(now, 40, Some(40 * MINUTE));
+    a.limits.push(Limit { percent: Some(10), ..a.limits[0].clone() });
+    let b = report(now, 20, Some(10 * MINUTE));
+    let expired = report(now, 99, Some(now));
+    let mut snapshot = Snapshot { reports: vec![a, b, expired], ..Snapshot::default() };
+    History::default().update(&mut snapshot, &[Some(1), Some(2), Some(3)], false, now);
+    assert_eq!(snapshot.windows, [BadgeWindow { report: 0, limit: 0, remaining: 70, expires_at: Some(10 * MINUTE) }]);
+}
+
+#[test]
+fn badge_and_pool_round_the_same_remaining_balance() {
+    for (used, expected) in [([40, 41], 60), ([130, 99], 1), ([100, 130], 0)] {
+        let mut snapshot = Snapshot { reports: used.into_iter().map(|n| report(MINUTE, n, None)).collect(),
+            ..Snapshot::default() };
+        History::default().update(&mut snapshot, &[None, None], false, MINUTE);
+        assert_eq!(snapshot.windows[0].remaining, expected);
+        assert_eq!(snapshot.history.unwrap()[0].points[0].remaining(), expected);
+    }
+}
+
+#[test]
 fn anonymous_pool_averages_matching_windows_without_inventing_a_shared_reset() {
     let mut history = History::default();
     let a = report(MINUTE, 70, Some(25 * MINUTE));

@@ -51,8 +51,20 @@ const ASSISTANT_ERROR: &str = "assistantError";
 const COMPANION_TURN_FAILURE: &str = "companion-turn-failure";
 // Keep these fixed strings in sync with the CLI's Companion failure categories.
 const FAILURE_TEXTS: &[(&str, &str)] = &[
+    (
+        "accountPolicy",
+        "The provider restricted access to this model or account.",
+    ),
     ("authentication", "The provider denied access."),
     ("blocked", "The provider blocked the request."),
+    (
+        "cyber",
+        "The provider flagged a possible cybersecurity risk. Review the request.",
+    ),
+    (
+        "safety",
+        "The provider declined the request under its content policy.",
+    ),
     ("connection", "The connection to the provider failed."),
     (
         "contextLength",
@@ -65,6 +77,10 @@ const FAILURE_TEXTS: &[(&str, &str)] = &[
     ),
     ("payload", "The request exceeded the provider's size limit."),
     ("rateLimit", "The provider rate limit was reached."),
+    (
+        "rateLimitExhausted",
+        "The provider still limits requests after three retries. Try again later.",
+    ),
     (
         "stopped",
         "The assistant stopped before finishing the reply.",
@@ -356,7 +372,9 @@ fn remap_saved_range<'a>(
 
 fn valid_entry_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
-        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
 fn source_id(record: &Value) -> Option<&str> {
@@ -2466,23 +2484,44 @@ fn saved_assistant_failure(message: &Value) -> Option<&'static str> {
     let has = |phrases: &[&str]| phrases.iter().any(|phrase| diagnostic.contains(phrase));
     // Legacy journals may lack structured status and flags. Only select fixed
     // display text; never include the original diagnostic in a transcript.
-    let category = if has_flag(0x0080_0000)
+    let details = &message["stopDetails"];
+    let refusal = matches!(string(details, "type"), "refusal" | "sensitive");
+    let detail = diagnostic
+        .rsplit_once("antigravity quota or rate limit reached: ")
+        .map_or(diagnostic.as_str(), |(_, body)| body);
+    let category = if (refusal && matches!(string(details, "category"), "cyber" | "cybersecurity"))
+        || has(&[
+            "cyber_policy",
+            "flagged for possible cybersecurity risk",
+            "trusted access for cyber",
+        ]) {
+        "cyber"
+    } else if refusal
+        || has(&[
+            "content_filter",
+            "content filter",
+            "classifier refusal",
+            "content policy",
+            "safety policy",
+            "blocked by policy",
+            "your prompt was flagged as potentially violating our usage policy",
+        ])
+    {
+        "safety"
+    } else if has_flag(0x0000_4000) || has(&["access restricted or policy refusal"]) {
+        "accountPolicy"
+    } else if has_flag(0x0000_8000) {
+        "blocked"
+    } else if has_flag(0x0080_0000)
         || has(&[
             "context_length_exceeded",
             "maximum context length",
             "context overflow",
             "exceeds the context window",
             "prompt is too long",
-        ]) {
-        "contextLength"
-    } else if has_flag(0x0000_8000)
-        || matches!(
-            string(&message["stopDetails"], "type"),
-            "refusal" | "sensitive"
-        )
-        || has(&["content_filter", "content filter", "classifier refusal"])
+        ])
     {
-        "blocked"
+        "contextLength"
     } else if has_flag(0x0100_0000 | 0x4000_0000)
         || matches!(status, Some(401 | 403))
         || has(&[
@@ -2495,19 +2534,39 @@ fn saved_assistant_failure(message: &Value) -> Option<&'static str> {
         ])
     {
         "authentication"
-    } else if status == Some(429)
-        || has(&["rate limit", "rate_limit", "too many requests", "http 429"])
-    {
-        "rateLimit"
     } else if has_flag(0x0008_0000)
         || status == Some(402)
         || has(&[
-            "quota exceeded",
             "quota_exceeded",
             "insufficient_quota",
             "usage limit",
+            "quota exhausted",
+            "quota_exhausted",
         ])
+        || (has(&["quota exceeded"]) && !has(&["concurrent requests quota exceeded"]))
     {
+        "usageLimit"
+    } else if status == Some(429)
+        || detail
+            .strip_prefix("429")
+            .is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+        || diagnostic.starts_with("retry budget exhausted after 3 retries: 429 ")
+        || [
+            "rate limit",
+            "rate_limit",
+            "rate-limit",
+            "too many requests",
+            "http 429",
+        ]
+        .iter()
+        .any(|term| detail.contains(term))
+    {
+        if error.starts_with("Retry budget exhausted after 3 retries: ") {
+            "rateLimitExhausted"
+        } else {
+            "rateLimit"
+        }
+    } else if detail != diagnostic {
         "usageLimit"
     } else if has_flag(0x8000_0000)
         || status == Some(413)
@@ -3227,7 +3286,8 @@ mod tests {
     #[test]
     fn reply_ids_follow_visible_saved_parts_but_not_reasoning_or_unsafe_references() {
         let rows = transcript(concat!(
-            r#"{"type":"message","id":"input_1","parentId":null,"message":{"role":"user","content":"Check"}}"#, "\n",
+            r#"{"type":"message","id":"input_1","parentId":null,"message":{"role":"user","content":"Check"}}"#,
+            "\n",
             r#"{"type":"message","id":"Reply-2","parentId":"input_1","message":{"role":"assistant","content":[{"type":"text","text":"First"},{"type":"thinking","summary":false,"thinking":"hidden"},{"type":"text","text":"second"}]}}"#
         ));
         let wire = serde_json::to_value(&rows).unwrap();
@@ -3237,7 +3297,9 @@ mod tests {
         assert_eq!(wire[3]["entryId"], "Reply-2");
         assert_eq!(serde_json::from_value::<Vec<Message>>(wire).unwrap(), rows);
         for bad in ["", "../other", "a?turns=2", "name\ntext", &"a".repeat(129)] {
-            let row: Message = serde_json::from_value(json!({"role":"user","entryId":bad,"text":"Check"})).unwrap();
+            let row: Message =
+                serde_json::from_value(json!({"role":"user","entryId":bad,"text":"Check"}))
+                    .unwrap();
             assert_eq!(row.entry_id, None);
         }
     }
@@ -3275,9 +3337,19 @@ mod tests {
         assert_eq!(sessions.len(), 2);
         assert_eq!((&*sessions[0].id, &*sessions[0].title), ("test", "Managed"));
         assert_eq!((&*sessions[1].id, &*sessions[1].title), ("test", "Normal"));
-        assert_eq!(sessions[0].path.as_os_str(), companion.join("bucket").join("test.jsonl").as_os_str());
-        assert_eq!(sessions[1].path.as_os_str(), primary.join("bucket").join("test.jsonl").as_os_str());
-        let alias = agent.join("companion").join("..").join("companion").join("sessions");
+        assert_eq!(
+            sessions[0].path.as_os_str(),
+            companion.join("bucket").join("test.jsonl").as_os_str()
+        );
+        assert_eq!(
+            sessions[1].path.as_os_str(),
+            primary.join("bucket").join("test.jsonl").as_os_str()
+        );
+        let alias = agent
+            .join("companion")
+            .join("..")
+            .join("companion")
+            .join("sessions");
         let rejected = list_with_companion(&primary, &alias)?;
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].title, "Normal");
@@ -3813,6 +3885,58 @@ mod tests {
                 ],
             );
             assert_eq!(saved.saved_replies, [[1, 3]]);
+        }
+    }
+
+    #[test]
+    fn provider_blocks_match_live_and_saved_without_diagnostics() {
+        for (fields, category) in [
+            (json!({"errorStatus":429}), "rateLimit"),
+            (
+                json!({"errorStatus":429, "errorMessage":"insufficient_quota"}),
+                "usageLimit",
+            ),
+            (json!({"errorMessage":"429 quota exceeded"}), "usageLimit"),
+            (
+                json!({"errorMessage":"Antigravity quota or rate limit reached: exhausted"}),
+                "usageLimit",
+            ),
+            (
+                json!({"errorMessage":"Antigravity quota or rate limit reached: Too many requests"}),
+                "rateLimit",
+            ),
+            (
+                json!({"errorMessage":"Retry budget exhausted after 3 retries: 429 rate_limit_error"}),
+                "rateLimitExhausted",
+            ),
+            (
+                json!({"errorStatus":403, "errorId":0xc000}),
+                "accountPolicy",
+            ),
+            (
+                json!({"errorStatus":429, "errorMessage":"content_filter"}),
+                "safety",
+            ),
+            (
+                json!({"errorMessage":"code=cyber_policy private detail"}),
+                "cyber",
+            ),
+            (
+                json!({"stopDetails":{"type":"refusal", "category":"cyber", "explanation":"private detail"}}),
+                "cyber",
+            ),
+        ] {
+            let mut message = fields;
+            message["stopReason"] = json!("error");
+            let text = saved_assistant_failure(&message).unwrap();
+            assert_ne!(text, FAILED_REPLY);
+            assert_eq!(text, failure_text(category));
+            assert!(!text.contains("private detail"));
+            let live: Message = serde_json::from_value(json!({
+                "role":"assistantError", "text":text,
+            }))
+            .unwrap();
+            assert_eq!(live.text, text);
         }
     }
 

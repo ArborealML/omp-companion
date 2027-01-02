@@ -87,6 +87,14 @@ impl Fixture {
         assert!(self.hub.borrow_mut().receive(peer, &frame));
     }
 
+    async fn settled(&self) {
+        timeout(Duration::from_secs(2), async {
+            while self.hub.borrow().usage.sampling {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+    }
+
     fn starts(&self) -> std::io::Result<usize> {
         fs::read_to_string(self.profile.join("starts")).map(|lines| lines.lines().count())
     }
@@ -119,6 +127,7 @@ async fn usage_requires_pairing_and_managed_profile_and_coalesces_across_clients
         assert!(reply_of(&mut shared_rx, "unpaired").await.is_none());
         assert!(!f.profile.join("starts").exists());
 
+        f.hub.borrow_mut().start_usage_polling();
         let (a, _a, mut a_rx) = f.connect(true);
         let (b, _b, mut b_rx) = f.connect(true);
         management(&mut a_rx, true);
@@ -137,53 +146,58 @@ async fn usage_requires_pairing_and_managed_profile_and_coalesces_across_clients
         f.send(shared, "unpaired cached");
         assert!(reply_of(&mut shared_rx, "unpaired cached").await.is_none());
 
-        // Expire only the local snapshot; the next caller must start a probe.
-        {
-            let mut hub = f.hub.borrow_mut();
-            let cache = hub.usage.cache.as_mut().unwrap();
-            cache.received = cache.received.checked_sub(CACHE_LIFETIME).unwrap();
-        }
         f.send(a, "refresh");
         assert_eq!(reply_of(&mut a_rx, "refresh").await.as_ref(), Some(&data));
-        assert_eq!(f.starts().unwrap(), 2);
+        assert_eq!(f.starts().unwrap(), 1);
 
         f.hub.borrow_mut().manager = None;
         let (unmanaged, _unmanaged, mut unmanaged_rx) = f.connect(true);
         f.send(unmanaged, "unmanaged");
         assert!(reply_of(&mut unmanaged_rx, "unmanaged").await.is_none());
-        assert_eq!(f.starts().unwrap(), 2);
+        assert_eq!(f.starts().unwrap(), 1);
     }).await;
 }
 
 #[tokio::test]
-async fn quota_history_is_shared_and_an_unrelated_managed_profile_starts_empty() {
+async fn unattended_polls_supply_the_same_history_and_forecast_to_late_clients() {
     LocalSet::new().run_until(async {
         let f = Fixture::new("cat observation");
-        let (a, _a, mut a_rx) = f.connect(true);
-        let (b, _b, mut b_rx) = f.connect(true);
-        let (guest, _guest, mut guest_rx) = f.connect(false);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         let data = |at, used| serde_json::json!({"reports":[{
             "provider":"example", "fetchedAt":at, "metadata": {"credentialId": 7777777},
             "limits":[{"label":"Weekly","amount":{"usedFraction":used}}]
         }]}).to_string();
         fs::write(f.profile.join("observation"), data(now - 6 * 60_000, 0.2)).unwrap();
-        f.send(a, "sample one");
-        let first = reply_of(&mut a_rx, "sample one").await.unwrap();
-        assert_eq!(first.history.as_ref().unwrap()[0].points[0].used, 20);
-        f.send(b, "same sample");
-        assert_eq!(reply_of(&mut b_rx, "same sample").await.as_ref(), Some(&first));
-
+        f.hub.borrow_mut().start_usage_polling();
+        f.settled().await;
+        assert_eq!(f.starts().unwrap(), 1);
         fs::write(f.profile.join("observation"), data(now, 0.3)).unwrap();
-        {
-            let mut hub = f.hub.borrow_mut();
-            let cache = hub.usage.cache.as_mut().unwrap();
-            cache.received = cache.received.checked_sub(CACHE_LIFETIME).unwrap();
-        }
-        f.send(b, "sample two");
-        let second = reply_of(&mut b_rx, "sample two").await.unwrap();
+        // Advance the hub timer, not the subprocess deadlines. A delayed tick
+        // after suspend must not replay every missed poll.
+        tokio::time::pause();
+        tokio::time::advance(6 * POLL_PERIOD).await;
+        tokio::time::resume();
+        timeout(Duration::from_secs(2), async {
+            while f.starts().unwrap() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        f.settled().await;
+        assert_eq!(f.starts().unwrap(), 2);
+        let (a, _a, mut a_rx) = f.connect(true);
+        let (b, _b, mut b_rx) = f.connect(true);
+        let (guest, _guest, mut guest_rx) = f.connect(false);
+        f.send(a, "phone");
+        let second = reply_of(&mut a_rx, "phone").await.unwrap();
+        f.send(b, "desktop");
+        assert_eq!(reply_of(&mut b_rx, "desktop").await.as_ref(), Some(&second));
+        assert_eq!(f.starts().unwrap(), 2);
         let trace = &second.history.as_ref().unwrap()[0];
         assert_eq!(trace.points.iter().map(|point| point.used).collect::<Vec<_>>(), [20, 30]);
+        assert_eq!(second.windows[0].remaining, 70);
+        assert_eq!(trace.pace, omp_core::usage::Pace::Rising {
+            points_per_hour: 100., exhaustion_at: now + 42 * 60_000, reset_at: None,
+        });
         assert!(!serde_json::to_string(&second).unwrap().contains("credentialId"));
         f.send(guest, "unpaired history");
         assert!(reply_of(&mut guest_rx, "unpaired history").await.is_none());
@@ -191,6 +205,9 @@ async fn quota_history_is_shared_and_an_unrelated_managed_profile_starts_empty()
         let different = Fixture::new("cat observation");
         fs::write(different.profile.join("observation"), data(now, 0.9)).unwrap();
         f.hub.borrow_mut().manager = different.hub.borrow().manager.clone();
+        f.send(a, "before next sample");
+        assert!(reply_of(&mut a_rx, "before next sample").await.is_none());
+        f.hub.borrow_mut().sample_usage();
         f.send(a, "different profile");
         let clean = reply_of(&mut a_rx, "different profile").await.unwrap();
         let trace = &clean.history.as_ref().unwrap()[0];
@@ -199,19 +216,16 @@ async fn quota_history_is_shared_and_an_unrelated_managed_profile_starts_empty()
 }
 
 #[tokio::test]
-async fn usage_revoked_before_spawn_does_not_touch_the_profile() {
+async fn replacing_the_managed_profile_before_the_first_probe_cancels_sampling() {
     LocalSet::new().run_until(async {
         let f = Fixture::new(QUOTAS).with_native(NATIVE_QUOTAS);
         let (peer, revoke, mut rx) = f.connect(true);
         management(&mut rx, true);
+        f.hub.borrow_mut().start_usage_polling();
         f.send(peer, "revoked before spawn");
         revoke.send(()).unwrap();
-        // The queued worker must recheck the originating connection before spawn.
-        timeout(Duration::from_secs(2), async {
-            while f.hub.borrow().usage.flight.is_some() {
-                tokio::task::yield_now().await;
-            }
-        }).await.unwrap();
+        f.hub.borrow_mut().manager = None;
+        f.settled().await;
         assert!(!f.profile.join("starts").exists());
         assert!(!f.native_home().join("starts").exists());
         while let Ok(frame) = rx.try_recv() {
@@ -227,6 +241,7 @@ async fn usage_rechecks_authorization_between_spawn_and_reply() {
         let (a, revoke, mut a_rx) = f.connect(true);
         let (b, _b, mut b_rx) = f.connect(true);
         management(&mut a_rx, true);
+        f.hub.borrow_mut().start_usage_polling();
         f.send(a, "revoked while reading");
         f.send(b, "still paired");
         timeout(Duration::from_secs(2), async {
@@ -255,6 +270,7 @@ async fn usage_keeps_native_and_omp_failures_independent() {
     LocalSet::new().run_until(async {
         let f = Fixture::new("printf 'private diagnostic' >&2; exit 1").with_native(NATIVE_QUOTAS);
         let (peer, _revocation, mut rx) = f.connect(true);
+        f.hub.borrow_mut().start_usage_polling();
         f.send(peer, "native only");
         let data = reply_of(&mut rx, "native only").await.unwrap();
         assert!(data.omp_unavailable);
@@ -263,6 +279,7 @@ async fn usage_keeps_native_and_omp_failures_independent() {
 
         let f = Fixture::new(QUOTAS).with_native("printf 'Login required: private@example.test' >&2; exit 1");
         let (peer, _revocation, mut rx) = f.connect(true);
+        f.hub.borrow_mut().start_usage_polling();
         f.send(peer, "omp only");
         let data = reply_of(&mut rx, "omp only").await.unwrap();
         assert!(!data.omp_unavailable);
@@ -282,6 +299,7 @@ async fn usage_never_executes_an_agy_link_into_an_approved_project_or_a_replaced
         fs::rename(&bin, &project_bin).unwrap();
         symlink(&project_bin, &bin).unwrap();
         let (peer, _revocation, mut rx) = f.connect(true);
+        f.hub.borrow_mut().start_usage_polling();
         f.send(peer, "untrusted project link");
         let data = reply_of(&mut rx, "untrusted project link").await.unwrap();
         assert_eq!(data.reports[1].state, State::NotInstalled);
@@ -290,6 +308,9 @@ async fn usage_never_executes_an_agy_link_into_an_approved_project_or_a_replaced
         // A changed native home invalidates the cache, without blocking OMP.
         fs::rename(&home, home.with_file_name("previous-native-home")).unwrap();
         fs::create_dir(&home).unwrap();
+        f.send(peer, "invalid cached home");
+        assert!(reply_of(&mut rx, "invalid cached home").await.is_none());
+        f.hub.borrow_mut().sample_usage();
         f.send(peer, "replaced native home");
         let data = reply_of(&mut rx, "replaced native home").await.unwrap();
         assert_eq!(data.reports[1].state, State::Unavailable);
@@ -299,11 +320,12 @@ async fn usage_never_executes_an_agy_link_into_an_approved_project_or_a_replaced
 }
 
 #[tokio::test]
-async fn usage_stops_both_probes_when_the_last_paired_waiter_is_revoked() {
+async fn revoking_the_last_reader_does_not_cancel_the_hubs_probes() {
     LocalSet::new().run_until(async {
         let gated = "while [ ! -f release ]; do /bin/sleep 0.01; done";
         let f = Fixture::new(&format!("{gated}\n{QUOTAS}")).with_native(&format!("{gated}\n{NATIVE_QUOTAS}"));
         let (peer, revoke, mut rx) = f.connect(true);
+        f.hub.borrow_mut().start_usage_polling();
         f.send(peer, "revoked while both running");
         timeout(Duration::from_secs(2), async {
             while !f.profile.join("starts").exists() || !f.native_home().join("starts").exists() {
@@ -311,12 +333,14 @@ async fn usage_stops_both_probes_when_the_last_paired_waiter_is_revoked() {
             }
         }).await.unwrap();
         revoke.send(()).unwrap();
-        timeout(Duration::from_secs(2), async {
-            while f.hub.borrow().usage.flight.is_some() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }).await.unwrap();
-        assert!(f.hub.borrow().usage.cache.is_none());
+        fs::write(f.profile.join("release"), "").unwrap();
+        f.settled().await;
+        let (paired, _paired, mut paired_rx) = f.connect(true);
+        f.send(paired, "late");
+        let snapshot = reply_of(&mut paired_rx, "late").await.unwrap();
+        assert_eq!(snapshot.reports[0].limits[0].remaining(), Some(77));
+        assert_eq!(snapshot.reports[1].limits[0].remaining(), Some(20));
+        assert_eq!(f.starts().unwrap(), 1);
         while let Ok(frame) = rx.try_recv() {
             assert!(!matches!(serde_json::from_str::<Server>(&frame).unwrap(), Server::Usage { .. }));
         }
@@ -333,6 +357,7 @@ head -c 2097152 /dev/zero | tr '\000' ' '
 printf 'private diagnostic\n' >&2
 "#);
         let (peer, _revocation, mut rx) = f.connect(true);
+        f.hub.borrow_mut().start_usage_polling();
         f.send(peer, "oversized");
         assert!(reply_of(&mut rx, "oversized").await.is_none());
         f.send(peer, "cached failure");

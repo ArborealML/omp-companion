@@ -733,6 +733,7 @@ async fn main() -> io::Result<()> {
                 registry.borrow().paired_ids(),
             );
             alerts::Feed::start(&hub, env::var_os("OMP_COMPANION_ALERT_DIR").map(PathBuf::from))?;
+            hub.borrow_mut().start_usage_polling();
             tokio::select! {
                 result = shutdown => result,
                 result = control.run() => result,

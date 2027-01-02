@@ -75,10 +75,13 @@ pub struct Report {
     pub state: State,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub reports: Vec<Report>,
+    /// Hub averages for the badge, keyed by a representative report and limit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<Window>,
     /// The redacted CLI probe failed; native quota may still be present.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub omp_unavailable: bool,
@@ -87,7 +90,17 @@ pub struct Snapshot {
     pub history: Option<Vec<Series>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Window {
+    pub report: usize,
+    pub limit: usize,
+    pub remaining: u16,
+    /// Stop showing an average as soon as any contributing reading expires.
+    pub expires_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Series {
     /// A hub-local sequence number, unrelated to any credential identity.
@@ -101,6 +114,8 @@ pub struct Series {
     /// The latest point still represents a usable reading in this snapshot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub current: bool,
+    #[serde(default)]
+    pub pace: Pace,
     pub points: Vec<Sample>,
 }
 
@@ -116,6 +131,10 @@ pub struct Sample {
     pub break_before: Break,
 }
 
+impl Sample {
+    pub fn remaining(&self) -> u16 { 100u16.saturating_sub(self.used) }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Break {
@@ -129,8 +148,11 @@ impl Break {
     fn is_continuous(&self) -> bool { *self == Self::Continuous }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Pace {
+    #[default]
+    Unsupported,
     Stale,
     Learning,
     Flat,
@@ -139,16 +161,22 @@ pub enum Pace {
 }
 
 impl Series {
+    /// The client can expire an estimate between updates, but never extrapolates a new one.
     pub fn pace(&self, now: u64) -> Pace {
-        let Some(last) = self.points.last() else { return Pace::Learning; };
-        if !self.current || now.saturating_sub(last.at) >= STALE_AFTER_MS
-            || last.reset.is_some_and(|reset| reset <= now)
-        {
+        if !self.current || self.points.last().is_none_or(|last| {
+            now.saturating_sub(last.at) >= STALE_AFTER_MS || last.reset.is_some_and(|reset| reset <= now)
+        }) {
             return Pace::Stale;
         }
+        self.pace
+    }
+
+    /// Called once by the hub when publishing a new observation.
+    pub fn forecast(points: &[Sample], current: bool) -> Pace {
+        let Some(last) = points.last().filter(|_| current) else { return Pace::Stale; };
         if last.used >= 100 { return Pace::Exhausted; }
         let mut first = last;
-        for point in self.points[..self.points.len() - 1].iter().rev() {
+        for point in points[..points.len() - 1].iter().rev() {
             if first.break_before != Break::Continuous || point.at >= first.at || point.used > first.used
                 || first.at - point.at > OBSERVATION_GAP_MS || last.at - point.at > PACE_LOOKBACK_MS
                 || point.reset.is_some_and(|reset| reset <= first.at)
@@ -193,19 +221,21 @@ mod tests {
         let minute = 60_000;
         let reset = 41 * minute;
         let point = |min, used, break_before| Sample { at: min * minute, used, reset: Some(reset), break_before };
-        let mut series = Series { id: 1, report: 0, limit: 0, pooled: false, current: true, points: vec![
+        let mut series = Series { id: 1, report: 0, limit: 0, pooled: false, current: true, pace: Pace::Unsupported, points: vec![
             point(1, 90, Break::Continuous), point(8, 20, Break::Reset), point(18, 40, Break::Continuous),
         ] };
+        assert_eq!(series.pace(18 * minute), Pace::Unsupported);
+        series.pace = Series::forecast(&series.points, series.current);
         assert_eq!(series.pace(18 * minute), Pace::Rising {
             points_per_hour: 120., exhaustion_at: 48 * minute, reset_at: Some(reset),
         });
         assert_eq!(series.pace(28 * minute), Pace::Stale);
         series.points[2].break_before = Break::Gap;
-        assert_eq!(series.pace(18 * minute), Pace::Learning);
+        assert_eq!(Series::forecast(&series.points, true), Pace::Learning);
         series.points[2] = point(18, 20, Break::Continuous);
-        assert_eq!(series.pace(18 * minute), Pace::Flat);
+        assert_eq!(Series::forecast(&series.points, true), Pace::Flat);
         series.points[2] = point(18, 100, Break::Continuous);
-        assert_eq!(series.pace(18 * minute), Pace::Exhausted);
+        assert_eq!(Series::forecast(&series.points, true), Pace::Exhausted);
         series.current = false;
         assert_eq!(series.pace(18 * minute), Pace::Stale);
     }

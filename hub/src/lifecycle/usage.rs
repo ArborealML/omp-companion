@@ -137,8 +137,7 @@ async fn probe(mut command: Command, diagnostics: bool, available: &impl Fn() ->
         ).ok()?;
         Some(ProbeOutput { success: child.wait().await.ok()?.success(), stdout, stderr })
     };
-    // Both probes belong to the flight, not to the first caller. Keep them
-    // running only while at least one waiter and the managed profile are valid.
+    // The hub owns both probes. Cancel them if its managed profile changes.
     let cancelled = async {
         while available() { time::sleep(Duration::from_millis(100)).await; }
     };
@@ -208,11 +207,18 @@ fn numeric_amount(used: Option<f64>, cap: Option<f64>, remaining: Option<f64>, u
         "bytes" => "bytes",
         _ => return None,
     };
-    match (used, cap, remaining) {
-        (Some(used), Some(cap), _) => Some(format!("{used} / {cap} {unit}")),
-        (_, _, Some(remaining)) => Some(format!("{remaining} {unit} left")),
-        (Some(used), _, _) => Some(format!("{used} {unit} used")),
+    // Prefer the provider's balance. Only derive exact counts, not fractional
+    // charges where subtraction can introduce spurious decimal places.
+    let remaining = remaining.or_else(|| {
+        let (used, cap) = used.zip(cap)?;
+        (used.fract() == 0. && cap.fract() == 0.).then(|| (cap - used).max(0.))
+    });
+    match (remaining, cap, used) {
+        (Some(left), Some(cap), _) => Some(format!("{left} of {cap} {unit} remaining")),
+        (Some(left), _, _) => Some(format!("{left} {unit} remaining")),
+        (_, Some(cap), Some(used)) => Some(format!("{used} {unit} used · {cap} {unit} limit")),
         (_, Some(cap), _) => Some(format!("{cap} {unit} limit")),
+        (_, _, Some(used)) => Some(format!("{used} {unit} used")),
         _ => None,
     }
 }

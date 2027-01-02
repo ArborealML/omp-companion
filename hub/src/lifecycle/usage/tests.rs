@@ -20,7 +20,7 @@ fn usage_projects_only_public_fields() {
             "limits": [{
                 "id": "limit-private", "label": "Usage window",
                 "scope": {"provider": "example", "modelId": "actual-model", "orgId": "org-private"},
-                "amount": {"used": 1, "limit": 2, "unit": "requests", "raw": "amount-private"},
+                "amount": {"used": 1, "limit": 4, "unit": "requests", "raw": "amount-private"},
                 "window": {"resetsAt": resets_at, "id": "window-private", "resetLabel": "reset-private"},
                 "notes": ["limit-note-private"], "modelUsages": [{"modelId": "breakdown-private"}],
             }, {
@@ -36,8 +36,8 @@ fn usage_projects_only_public_fields() {
     }));
     assert_eq!(snap.reports[0].fetched_at, fetched_at);
     assert_eq!(snap.reports[0].limits[0], Limit {
-        label: "Usage window".into(), model: Some("actual-model".into()), percent: Some(50),
-        resets_at: Some(resets_at), amount: Some("1 / 2 requests".into()), billing: Billing::Unknown,
+        label: "Usage window".into(), model: Some("actual-model".into()), percent: Some(25),
+        resets_at: Some(resets_at), amount: Some("3 of 4 requests remaining".into()), billing: Billing::Unknown,
         state: State::Available,
     });
     let unsafe_limit = &snap.reports[0].limits[1];
@@ -88,7 +88,7 @@ fn usage_tracks_used_percent_and_explicit_billing_without_inventing_limits() {
     assert_eq!(reports[3].billing, Billing::Unlimited);
     assert_eq!(reports[4].billing, Billing::Unlimited);
     assert_eq!(reports[5].billing, Billing::Unknown);
-    assert_eq!(reports[6].limits[0].amount.as_deref(), Some("1.25 USD left"));
+    assert_eq!(reports[6].limits[0].amount.as_deref(), Some("1.25 USD remaining"));
     assert_eq!(reports[6].limits[0].billing, Billing::Metered);
     assert!(!serde_json::to_string(&reports).unwrap().contains("diagnostic"));
 }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use omp_core::usage::{Billing, Break, Limit, OBSERVATION_GAP_MS, Report, STALE_AFTER_MS, Sample, Series, Snapshot, State};
+use omp_core::usage::{Billing, Break, Limit, OBSERVATION_GAP_MS, Report, STALE_AFTER_MS, Sample, Series, Snapshot, State, Window as BadgeWindow};
 
 const MAX_SERIES: usize = 64;
 const MAX_POINTS: usize = 160;
@@ -74,6 +74,9 @@ impl History {
         }
         let mut output = Vec::new();
         for (window, indexes) in windows {
+            if let Some(average) = badge_window(reports, &indexes, now) {
+                snapshot.windows.push(average);
+            }
             let mut ambiguous = false;
             let mut untracked_account = false;
             for (n, &(i, j)) in indexes.iter().enumerate() {
@@ -155,8 +158,50 @@ impl History {
         });
         let mut points: Vec<_> = track.points.iter().copied().collect();
         if let Some(first) = points.first_mut() { first.break_before = Break::Continuous; }
-        Some(Series { id: track.id, report, limit, pooled: source == Source::ProviderPool, current, points })
+        let pace = Series::forecast(&points, current);
+        Some(Series { id: track.id, report, limit, pooled: source == Source::ProviderPool, current, pace, points })
     }
+}
+
+// Each report contributes once to a window, even if the provider repeats a
+// counter. Different model scopes and reset windows never share an average.
+fn badge_window(reports: &[Report], indexes: &[Index], now: u64) -> Option<BadgeWindow> {
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    let mut expires_at = None;
+    let mut representative = None;
+    for account in indexes.chunk_by(|a, b| a.0 == b.0) {
+        let i = account[0].0;
+        let report = &reports[i];
+        if report.billing != Billing::Unknown || !matches!(report.state, State::Available | State::Exhausted) {
+            continue;
+        }
+        let expiry = (report.fetched_at != 0).then(|| report.fetched_at.saturating_add(STALE_AFTER_MS));
+        if expiry.is_some_and(|at| at <= now) { continue; }
+        let mut minimum = None;
+        for &(_, j) in account {
+            let limit = &report.limits[j];
+            let Some(left) = limit.remaining() else { continue };
+            if limit.resets_at.is_some_and(|at| at <= now) { continue; }
+            for at in [expiry, limit.resets_at].into_iter().flatten() {
+                expires_at = Some(expires_at.map_or(at, |old: u64| old.min(at)));
+            }
+            minimum = Some(minimum.map_or(left, |old: u16| old.min(left)));
+            representative.get_or_insert((i, j));
+        }
+        if let Some(left) = minimum {
+            sum += u64::from(left);
+            count += 1;
+        }
+    }
+    let (report, limit) = representative?;
+    Some(BadgeWindow { report, limit, remaining: average_remaining(sum, count), expires_at })
+}
+
+// Round in the same direction for the badge and graph. A positive balance
+// must not look exhausted, even if only one account has a point left.
+fn average_remaining(sum: u64, count: u64) -> u16 {
+    if sum == 0 { 0 } else { ((sum + count / 2) / count).max(1) as u16 }
 }
 
 fn sample(report: &Report, limit: &Limit, now: u64) -> Option<Sample> {
@@ -191,18 +236,14 @@ fn pool(reports: &[Report], ids: &[Option<u64>], indexes: &[Index], cohort: &mut
             latest_reset = Some(latest_reset.map_or(reset, |value: u64| value.max(reset)));
         }
         oldest = oldest.min(point.at);
-        sum += u64::from(point.used);
+        sum += u64::from(point.remaining());
         cohort.push(Member { credential: ids[i], reset: point.reset, used: point.used });
     }
     cohort.sort_unstable();
     let count = cohort.len() as u64;
-    // Don't turn a single remaining percentage point into a zero-quota claim
-    // merely by rounding an average, or let overage cancel another account's headroom.
-    let bounded_sum = cohort.iter().map(|member| u64::from(member.used.min(100))).sum::<u64>();
-    let used = if bounded_sum < 100 * count { ((bounded_sum + count / 2) / count).min(99) }
-        else { (sum + count / 2) / count };
+    let used = 100 - average_remaining(sum, count);
     let reset = earliest_reset.filter(|_| common_reset && close_reset(earliest_reset, latest_reset));
-    Some(Sample { at: oldest, used: used as u16, reset, break_before: Break::Continuous })
+    Some(Sample { at: oldest, used, reset, break_before: Break::Continuous })
 }
 
 fn close_reset(before: Option<u64>, after: Option<u64>) -> bool {
