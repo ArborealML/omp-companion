@@ -277,6 +277,41 @@ async fn rollout_migrates_idle_legacy_once_without_a_client_or_sleep_marker() {
 }
 
 #[tokio::test]
+async fn legacy_refusal_defers_but_failed_saves_need_attention_and_both_retry() {
+    LocalSet::new().run_until(async {
+        let f = Fixture::new(false);
+        fs::write(f.profile.join("capable"), "").unwrap();
+        let hub = f.recovering();
+        let mut live = f.live(&hub);
+        live["state"]["installation"] = true.into();
+        let (owner, mut terminal) = bridge(&hub, live);
+        recover(&hub).await;
+        for (error, status, attention) in [
+            ("The session could not be saved for suspension.", "failed", false),
+            ("The session could not be saved for suspension.", "failed", false),
+            ("Unknown error", "failed", true),
+            ("The session is not idle.", "busy", false),
+            ("The session is not idle.", "busy", false),
+        ] {
+            time::pause();
+            tokio::task::yield_now().await;
+            advance(81).await;
+            time::resume();
+            let sleep = frame(&mut terminal, |f| f["type"] == "sleep").await;
+            send(&hub, owner, json!({"type":"result","id":"a","request":sleep["request"],"error":error}));
+            assert_eq!(progress(&hub), json!({"id":"a","status":status,"failed":attention}));
+            assert!(!hub.borrow().sleep_in_flight("a"));
+            assert!(f.launches().is_empty());
+        }
+        recover(&hub).await;
+        let retry = frame(&mut terminal, |f| f["type"] == "sleep").await;
+        send(&hub, owner, json!({"type":"result","id":"a","request":retry["request"]}));
+        assert_eq!(progress(&hub)["status"], "restarting");
+        assert!(f.launches().is_empty());
+    }).await;
+}
+
+#[tokio::test]
 async fn rollout_does_not_suspend_for_an_old_target_or_over_a_stop_or_sleep() {
     LocalSet::new().run_until(async {
         for case in ["unsupported", "stopped", "sleeping", "uncertain"] {

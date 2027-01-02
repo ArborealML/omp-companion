@@ -3323,7 +3323,7 @@ impl Hub {
                         }
                     }
                     Ok(Server::Result { request, id, mut error }) => {
-                        if self.sleep_result(peer, &id, &request, error.is_none())
+                        if self.sleep_result(peer, &id, &request, error.as_deref())
                             || self.delegation_result(peer, &request, &id, error.as_deref())
                         {
                             return true;

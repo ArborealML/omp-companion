@@ -366,7 +366,7 @@ impl Hub {
             })
         else {
             if minutes.is_none() && self.catalog_current && !self.scanning {
-                self.migration_result(&id.clone(), false);
+                self.migration_result(&id.clone(), UpgradeStatus::Failed);
             }
             self.refresh();
             self.sync_idle_clock(owner, false);
@@ -466,7 +466,7 @@ impl Hub {
                 && matches!(attempt.phase, Phase::Preparing { invalidated: false })
                 && self.owners.get(&attempt.id) == Some(&owner)
             {
-                self.migration_result(&attempt.id, false);
+                self.migration_result(&attempt.id, UpgradeStatus::Failed);
             }
             self.sync_idle_clock(owner, false);
             return;
@@ -516,7 +516,7 @@ impl Hub {
         owner: PeerId,
         id: &str,
         request: &str,
-        accepted: bool,
+        error: Option<&str>,
     ) -> bool {
         let Some(attempt) = self
             .idle
@@ -527,14 +527,22 @@ impl Hub {
             return false;
         };
         if matches!(attempt.phase, Phase::Sent(_)) {
+            let accepted = error.is_none();
             if attempt.minutes.is_none() {
+                // Older workers check local work the hub cannot see. Only an
+                // explicit refusal to suspend is a deferral, never a save error.
+                let status = match error {
+                    None => UpgradeStatus::Restarting,
+                    Some("The session is not idle.") => UpgradeStatus::Busy,
+                    Some(_) => UpgradeStatus::Failed,
+                };
                 if accepted {
                     attempt.phase = Phase::Accepted;
                 } else {
                     self.idle.attempts.remove(&owner);
                     self.sync_idle_clock(owner, false);
                 }
-                self.migration_result(id, accepted);
+                self.migration_result(id, status);
                 return true;
             }
             if accepted {

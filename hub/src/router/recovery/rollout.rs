@@ -258,16 +258,18 @@ impl Hub {
         self.offer_installation(peer);
     }
 
-    pub(in crate::router) fn migration_result(&mut self, id: &str, accepted: bool) {
+    pub(in crate::router) fn migration_result(&mut self, id: &str, status: Status) {
         let Some(entry) = self.recovery.running.get_mut(id) else {
             return;
         };
         let p = &mut entry.upgrade;
-        let (status, failures) = if accepted {
+        if status == Status::Restarting {
             p.challenge = None;
-            (Status::Restarting, 0)
+        }
+        let failures = if status == Status::Failed {
+            p.failures.saturating_add(1).min(ATTENTION)
         } else {
-            (Status::Failed, p.failures.saturating_add(1).min(ATTENTION))
+            0
         };
         if self.recovery.record(id, status, failures) {
             self.publish_list();
