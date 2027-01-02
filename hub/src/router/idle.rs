@@ -1,6 +1,6 @@
 use super::*;
 use crate::lifecycle::{IdleSettings, SleepReservation};
-use omp_core::idle::Policy;
+use omp_core::{idle::Policy, protocol::UpgradeStatus};
 use tokio::{task::AbortHandle, time::Instant};
 
 const TRANSITION: &str = "This session is suspending. Wait for the saved session to appear.";
@@ -52,7 +52,8 @@ struct Attempt {
     revision: String,
     journal: String,
     request: String,
-    minutes: u32,
+    // None is a legacy upgrade, not a user-requested sleep.
+    minutes: Option<u32>,
     phase: Phase,
 }
 
@@ -209,37 +210,56 @@ impl Hub {
         let (manager, settings) = self.idle_settings()?;
         let bridge = self.peers.get(&owner)?;
         let state = bridge.state.as_ref()?;
-        let id = &state.session.id;
-        let project = &state.session.project;
-        let root = manager.idle_root(project)?;
+        let root = manager.idle_root(&state.session.project)?;
         let minutes = settings
             .policy
             .workspaces
             .get(root)
             .copied()
             .unwrap_or(settings.policy.minutes);
-        (minutes != 0
-            && bridge.tx.as_ref().is_some_and(|tx| !tx.is_closed())
-            && state.sleep_capable
-            && state.session.managed
-            && !state.branch.is_empty()
-            && state
-                .journal_revision
-                .as_deref()
-                .is_some_and(valid_revision)
-            && clone_idle(state)
-            && state.controls.as_ref().is_some_and(|c| {
-                !c.owner_waiting
-                    && c.queue_order.is_empty()
-                    && !c.agents.iter().any(|a| a.status == "running")
-            })
-            && !self
-                .requests
-                .values()
-                .any(|p| p.owner == owner && p.id == *id && p.kind.changes_session())
-            && !self.tasks.blocks_idle(id, project, owner)
-            && !self.transfers.blocks_idle(owner))
-        .then_some(minutes)
+        (minutes != 0 && self.suspension_blocker(owner).is_none()).then_some(minutes)
+    }
+
+    fn suspension_blocker(&self, owner: PeerId) -> Option<UpgradeStatus> {
+        let bridge = &self.peers[&owner];
+        let state = bridge.state.as_ref().unwrap();
+        let id = &state.session.id;
+        let project = &state.session.project;
+        let Some(controls) = &state.controls else { return Some(UpgradeStatus::Failed) };
+        if state.decision.is_some() || state.dialog.is_some() || controls.owner_waiting
+            || self.tasks.blocks_idle(id, project, owner)
+        {
+            return Some(UpgradeStatus::Dialog);
+        }
+        if !controls.queue.is_empty() || !controls.queue_order.is_empty() || self.transfers.blocks_idle(owner) {
+            return Some(UpgradeStatus::Input);
+        }
+        if controls.agents.iter().any(|a| a.status == "running") {
+            return Some(UpgradeStatus::Jobs);
+        }
+        if state.starting || !clone_idle(state)
+            || self.requests.values().any(|p| p.owner == owner && p.id == *id && p.kind.changes_session())
+        {
+            return Some(UpgradeStatus::Busy);
+        }
+        if !state.session.managed || !state.sleep_capable || state.branch.is_empty()
+            || !state.journal_revision.as_deref().is_some_and(valid_revision)
+            || bridge.tx.as_ref().is_none_or(|tx| tx.is_closed())
+        {
+            return Some(UpgradeStatus::Failed);
+        }
+        None
+    }
+
+    fn suspension_allowed(&self, owner: PeerId, minutes: Option<u32>) -> bool {
+        if minutes.is_some() {
+            return self.idle_minutes(owner) == minutes;
+        }
+        self.peers.get(&owner).and_then(|p| p.state.as_ref()).is_some_and(|state| {
+            !state.rollout_capable && self.recovery.legacy_candidate(&state.session.id)
+                && self.manager.as_ref().is_some_and(|m| m.idle_root(&state.session.project).is_some())
+                && self.suspension_blocker(owner).is_none()
+        })
     }
 
     pub(super) fn sync_idle_clocks(&mut self) {
@@ -250,16 +270,15 @@ impl Hub {
     }
 
     pub(super) fn sync_idle_clock(&mut self, owner: PeerId, activity: bool) {
-        let minutes = self.idle_minutes(owner);
-        if let Some(attempt) = self.idle.attempts.get_mut(&owner) {
-            if let Phase::Preparing { invalidated } = &mut attempt.phase
-                && (activity || minutes != Some(attempt.minutes))
+        if let Some(attempt) = self.idle.attempts.get(&owner) {
+            if (activity || !self.suspension_allowed(owner, attempt.minutes))
+                && let Phase::Preparing { invalidated } = &mut self.idle.attempts.get_mut(&owner).unwrap().phase
             {
                 *invalidated = true;
             }
             return;
         }
-        let Some(minutes) = minutes else {
+        let Some(minutes) = self.idle_minutes(owner) else {
             self.idle.clocks.remove(&owner);
             return;
         };
@@ -304,6 +323,32 @@ impl Hub {
         let Some(minutes) = self.idle_minutes(owner) else {
             return;
         };
+        self.prepare_suspend(owner, Some(minutes));
+    }
+
+    pub(super) fn legacy_blocker(&self, owner: PeerId) -> Option<UpgradeStatus> {
+        let state = self.peers[&owner].state.as_ref().unwrap();
+        if self.idle.attempts.get(&owner).is_some_and(|a| a.minutes.is_none()) {
+            return Some(UpgradeStatus::Saving);
+        }
+        if self.managing || self.sleep_in_flight(&state.session.id) {
+            return Some(UpgradeStatus::Busy);
+        }
+        if self.manager.as_ref().is_none_or(|m| m.idle_root(&state.session.project).is_none()) {
+            return Some(UpgradeStatus::Failed);
+        }
+        self.suspension_blocker(owner)
+    }
+
+    pub(super) fn migrate_legacy(&mut self, owner: PeerId) {
+        if !self.managing && !self.idle.attempts.contains_key(&owner)
+            && self.suspension_allowed(owner, None)
+        {
+            self.prepare_suspend(owner, None);
+        }
+    }
+
+    fn prepare_suspend(&mut self, owner: PeerId, minutes: Option<u32>) {
         let state = self.peers[&owner].state.as_ref().unwrap();
         let id = &state.session.id;
         let project = &state.session.project;
@@ -320,6 +365,9 @@ impl Hub {
                     )
             })
         else {
+            if minutes.is_none() && self.catalog_current && !self.scanning {
+                self.migration_result(&id.clone(), false);
+            }
             self.refresh();
             self.sync_idle_clock(owner, false);
             return;
@@ -338,7 +386,9 @@ impl Hub {
         };
         let (id, project) = (attempt.id.clone(), attempt.project.clone());
         self.idle.attempts.insert(owner, attempt);
+        self.idle.clocks.remove(&owner);
         let worker = self.idle.workers.clone();
+        let probe = self.recovery.probe.clone();
         let weak = self.weak.clone();
         tokio::task::spawn_local(async move {
             let _slot = worker
@@ -353,6 +403,14 @@ impl Hub {
                 return;
             }
             drop(hub);
+            if minutes.is_none() && probe.get_or_try_init(|| async {
+                manager.supports_rollout().await.then_some(()).ok_or(())
+            }).await.is_err() {
+                if let Some(hub) = weak.upgrade() {
+                    hub.borrow_mut().idle_prepared(owner, None);
+                }
+                return;
+            }
             let prepared = tokio::task::spawn_blocking(move || {
                 if !manager
                     .revision(&project, &id, &path)
@@ -362,7 +420,11 @@ impl Hub {
                 {
                     return Ok(None);
                 }
-                manager.reserve_sleep(&project, &id)
+                if minutes.is_none() {
+                    manager.reserve_migration(&project, &id)
+                } else {
+                    manager.reserve_sleep(&project, &id)
+                }
             })
             .await;
             let prepared = match prepared {
@@ -388,7 +450,7 @@ impl Hub {
         !self.managing
             && matches!(attempt.phase, Phase::Preparing { invalidated: false })
             && self.owners.get(&attempt.id) == Some(&owner)
-            && self.idle_minutes(owner) == Some(attempt.minutes)
+            && self.suspension_allowed(owner, attempt.minutes)
             && self.peers[&owner].state.as_ref().is_some_and(|s| {
                 s.revision == attempt.revision
                     && s.branch == attempt.branch
@@ -399,7 +461,13 @@ impl Hub {
 
     fn idle_prepared(&mut self, owner: PeerId, reservation: Option<SleepReservation>) {
         let Some(reservation) = reservation else {
-            self.idle.attempts.remove(&owner);
+            if let Some(attempt) = self.idle.attempts.remove(&owner)
+                && attempt.minutes.is_none()
+                && matches!(attempt.phase, Phase::Preparing { invalidated: false })
+                && self.owners.get(&attempt.id) == Some(&owner)
+            {
+                self.migration_result(&attempt.id, false);
+            }
             self.sync_idle_clock(owner, false);
             return;
         };
@@ -459,6 +527,16 @@ impl Hub {
             return false;
         };
         if matches!(attempt.phase, Phase::Sent(_)) {
+            if attempt.minutes.is_none() {
+                if accepted {
+                    attempt.phase = Phase::Accepted;
+                } else {
+                    self.idle.attempts.remove(&owner);
+                    self.sync_idle_clock(owner, false);
+                }
+                self.migration_result(id, accepted);
+                return true;
+            }
             if accepted {
                 self.recovery.forget(id);
             }
@@ -519,8 +597,10 @@ impl Hub {
         match &mut attempt.phase {
             Phase::Preparing { invalidated } => *invalidated = true,
             Phase::Accepted => {
+                if attempt.minutes.is_some() {
+                    self.queue_sleep_readers(id);
+                }
                 self.idle.attempts.remove(&owner);
-                self.queue_sleep_readers(id);
             }
             Phase::Sent(_) => {
                 // The socket may have failed after the owner accepted. Retain

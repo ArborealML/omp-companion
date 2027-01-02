@@ -260,6 +260,7 @@ impl Hub {
                             executable: manager.executable(),
                             launch,
                             handoffs: launch && self.tasks.enabled(),
+                            rollout: None,
                         }
                         .encode(),
                     );

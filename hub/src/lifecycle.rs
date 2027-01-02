@@ -575,6 +575,22 @@ impl Manager {
         ((meta.dev(), meta.ino()) == expected).then_some(dir)
     }
 
+    /// Never suspend an old worker for a replacement that cannot acknowledge
+    /// adoption. This probe has no workspace, credentials or launch request.
+    pub(super) async fn supports_rollout(&self) -> bool {
+        let Ok(mut child) = self.cli_command()
+            .args(["--companion-lifecycle", "rollout-capability"])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else { return false };
+        matches!(start_exchange(&mut child, &[], START_TIMEOUT).await,
+            Some((status, _, bytes)) if status.success() && bytes.trim_ascii() == b"arbalest-rollout-v1")
+    }
+
     pub(super) fn executable(&self) -> &str {
         self.omp.to_str().expect("configured executable is UTF-8")
     }
@@ -1569,7 +1585,7 @@ exit "$(cat "${0%/*}/status")"
             ));
             assert!(matches!(
                 serde_json::from_str(&client.recv().await.unwrap()),
-                Ok(Server::List { sessions }) if sessions.len() == 2
+                Ok(Server::List { sessions, .. }) if sessions.len() == 2
                     && sessions.iter().any(|s| s.id == "target" && s.manageable && !s.forkable)
                     && sessions.iter().any(|s| s.id == "legacy" && !s.manageable && s.forkable)
             ));
@@ -1607,7 +1623,7 @@ exit "$(cat "${0%/*}/status")"
             assert!(hub.borrow_mut().receive(peer, r#"{"type":"list"}"#));
             assert!(matches!(
                 serde_json::from_str(&client.recv().await.unwrap()),
-                Ok(Server::List { sessions }) if sessions.len() == 2
+                Ok(Server::List { sessions, .. }) if sessions.len() == 2
                     && sessions.iter().any(|s| s.id == "target" && !s.manageable && !s.forkable)
             ));
             assert!(hub.borrow_mut().receive(peer, &manage(a).to_string()));

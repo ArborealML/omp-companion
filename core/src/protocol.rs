@@ -75,6 +75,31 @@ pub struct Summary {
     pub forkable: bool,
 }
 
+/// Only paired readers receive this inventory. No executable paths or diagnostics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Rollout {
+    pub id: String,
+    pub status: UpgradeStatus,
+    pub failed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum UpgradeStatus {
+    Current,
+    Pending,
+    Busy,
+    Input,
+    Dialog,
+    Jobs,
+    Scheduled,
+    Saving,
+    Restarting,
+    Failed,
+    Legacy,
+    Offline,
+}
+
 /// Bounded previews for the foreground navigator. Open the session on a
 /// dedicated connection to read options or answer; a preview grants no input.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -731,6 +756,8 @@ pub struct State {
     pub revision: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub installation: bool,
+    #[serde(default, rename = "rolloutCapable", skip_serializing)]
+    pub rollout_capable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cloneable: bool,
     // Published by the authenticated bridge for its settled, durable branch.
@@ -1488,6 +1515,14 @@ pub enum Server {
     AlertsEnabled,
     List {
         sessions: Vec<Summary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rollout: Vec<Rollout>,
+    },
+    /// Bridge-only reply to an installation challenge on this connection.
+    Upgrade {
+        id: String,
+        request: String,
+        status: UpgradeStatus,
     },
     State {
         state: State,

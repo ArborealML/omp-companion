@@ -4,6 +4,8 @@ use super::*;
 use rusqlite::{Connection, params};
 use tokio::task::AbortHandle;
 
+mod rollout;
+
 const GRACE: Duration = Duration::from_secs(10);
 const MAX_ATTEMPTS: i64 = 3;
 const QUIET_SECONDS: i64 = 300;
@@ -13,12 +15,15 @@ const HELD: &str = "Automatic recovery paused. Choose Resume to try again.";
 pub(super) struct Recovery {
     db: Option<Connection>,
     running: HashMap<String, Intent>,
+    target: String,
+    pub(super) probe: Arc<tokio::sync::OnceCell<()>>,
 }
 
 struct Intent {
     project: String,
     scope: String,
     timer: Option<AbortHandle>,
+    upgrade: rollout::Progress,
 }
 
 impl Drop for Intent {
@@ -30,28 +35,34 @@ impl Drop for Intent {
 }
 
 impl Recovery {
-    fn open(path: &Path) -> rusqlite::Result<Self> {
+    fn open(path: &Path, target: &str) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
         // The registry has a single hub writer. Never wait for a competing
         // connection on the socket thread. Commit only ownership transitions.
         db.busy_timeout(Duration::ZERO)?;
         db.execute_batch(
             "PRAGMA synchronous=FULL;
+             PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS running (
                id TEXT PRIMARY KEY, project TEXT NOT NULL, scope TEXT NOT NULL,
-               attempts INTEGER NOT NULL DEFAULT 0, last_attempt INTEGER NOT NULL DEFAULT 0);",
+               attempts INTEGER NOT NULL DEFAULT 0, last_attempt INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS rollout (
+               id TEXT PRIMARY KEY REFERENCES running(id) ON DELETE CASCADE,
+               target TEXT NOT NULL, status TEXT NOT NULL, failures INTEGER NOT NULL);",
         )?;
         let mut running = HashMap::new();
         {
-            let mut stmt = db.prepare("SELECT id,project,scope FROM running")?;
-            let mut rows = stmt.query([])?;
+            let mut stmt = db.prepare("SELECT r.id,r.project,r.scope,u.status,u.failures
+                FROM running r LEFT JOIN rollout u ON r.id=u.id AND u.target=?1")?;
+            let mut rows = stmt.query([target])?;
             while let Some(row) = rows.next()? {
                 running.insert(row.get(0)?, Intent {
                     project: row.get(1)?, scope: row.get(2)?, timer: None,
+                    upgrade: rollout::Progress::load(row.get(3)?, row.get(4)?),
                 });
             }
         }
-        Ok(Self { db: Some(db), running })
+        Ok(Self { db: Some(db), running, target: target.to_owned(), probe: Arc::default() })
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -78,7 +89,7 @@ impl Recovery {
         let Some(db) = &self.db else { return };
         let session = &state.session;
         let id = &session.id;
-        let Some(scope) = manager.filter(|_| session.managed && !state.starting)
+        let Some(scope) = manager.filter(|_| session.managed)
             .and_then(|m| m.recovery_scope(&session.project, id)) else {
             self.forget(id);
             return;
@@ -91,6 +102,12 @@ impl Recovery {
             }
             return;
         }
+        // A replacement can register while still starting. Keep existing intent for
+        // the same approved identity, but never adopt an unaccepted new launch.
+        if state.starting {
+            self.forget(id);
+            return;
+        }
         if db.execute("INSERT OR REPLACE INTO running(id,project,scope) VALUES(?1,?2,?3)",
             params![id, session.project, scope]).is_err()
         {
@@ -100,6 +117,7 @@ impl Recovery {
         }
         self.running.insert(id.clone(), Intent {
             project: session.project.clone(), scope, timer: None,
+            upgrade: rollout::Progress::default(),
         });
     }
 
@@ -134,7 +152,7 @@ impl Recovery {
 impl Hub {
     pub(crate) fn start_session_recovery(&mut self, path: &Path) -> std::io::Result<()> {
         let Some(manager) = self.manager.as_deref() else { return Ok(()) };
-        self.recovery = Recovery::open(path).map_err(std::io::Error::other)?;
+        self.recovery = Recovery::open(path, manager.executable()).map_err(std::io::Error::other)?;
         self.recovery.reauthorize(manager);
         if !self.recovery.running.is_empty() {
             self.refresh();
@@ -202,7 +220,11 @@ impl Hub {
             };
             let Some(hub) = weak.upgrade() else { return };
             let Some((store @ SavedStore::Managed(_), revision)) = checked else {
-                hub.borrow_mut().resume_finished(id, project, String::new(), true, Err(RESTORE_REOPEN.into()));
+                let mut hub = hub.borrow_mut();
+                if !hub.owners.contains_key(&id) {
+                    hub.recovery.hold_rollout(&id);
+                }
+                hub.resume_finished(id, project, String::new(), true, Err(RESTORE_REOPEN.into()));
                 return;
             };
             let launch = {
@@ -224,6 +246,10 @@ impl Hub {
             match &outcome {
                 Ok(ResumeOutcome::Stopped | ResumeOutcome::Sleeping) => hub.recovery.forget(&id),
                 Err(_) if launch => hub.schedule_session_recovery(&id),
+                Err(_) if !hub.owners.contains_key(&id) && !hub.attaching.contains_key(&id) => {
+                    hub.recovery.hold_rollout(&id);
+                    hub.publish_list();
+                }
                 _ => {}
             }
             hub.resume_finished(id, project, revision, true, outcome);

@@ -535,6 +535,8 @@ enum BridgeMessage<'a> {
         executable: &'a str,
         launch: bool,
         handoffs: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rollout: Option<&'a str>,
     },
     Launched {
         id: &'a str,
@@ -855,6 +857,7 @@ impl Hub {
             .retain(|_, job| job.owner != peer && job.client != peer);
         if let Some(state) = old.state {
             self.owners.remove(&state.session.id);
+            self.recovery.disconnect_worker(&state.session.id);
             self.idle_owner_departed(peer, &state.session.id);
             self.schedule_session_recovery(&state.session.id);
             self.schedule_recovery();
@@ -1032,10 +1035,19 @@ impl Hub {
                 }
             }
         }
-        let frame = encode(&Server::List { sessions });
+        let rollout = self.recovery.rollout_inventory(&self.owners);
+        let mut list = Server::List { sessions, rollout };
+        let paired = encode(&list);
+        let public = if self.peers.iter().any(|(&id, p)| eligible(id, p) && !p.paired_authorized()) {
+            let Server::List { rollout, .. } = &mut list else { unreachable!() };
+            rollout.clear();
+            encode(&list)
+        } else {
+            paired.clone()
+        };
         for (&id, peer) in &mut self.peers {
             if eligible(id, peer) {
-                peer.send(frame.clone());
+                peer.send(if peer.paired_authorized() { paired.clone() } else { public.clone() });
             }
         }
     }
@@ -1582,6 +1594,7 @@ impl Hub {
                         .unwrap_or_default(),
                     cloneable: false,
                     installation: false,
+                    rollout_capable: false,
                     journal_revision: None,
                     clone_checkpoint: false,
                     sleep_capable: false,
@@ -1947,6 +1960,12 @@ impl Hub {
                 attempt.timeout = None;
                 let revision = attempt.revision.clone();
                 hub.finish_restores(&attach_id, &revision, Some(RESUME_NO_OWNER), false);
+                if hub.recovery.tracked(&attach_id) && !hub.owners.contains_key(&attach_id) {
+                    // Launch was accepted, but the writer is unconfirmed. Never
+                    // start another one just because the report timed out.
+                    hub.recovery.hold_rollout(&attach_id);
+                    hub.publish_list();
+                }
             }
         });
         self.attaching.insert(
@@ -2828,6 +2847,9 @@ impl Hub {
             },
             Role::Bridge => {
                 match serde_json::from_str(text) {
+                    Ok(Server::Upgrade { id, request, status }) => {
+                        self.upgrade_report(peer, &id, &request, status);
+                    }
                     Ok(Server::Owner { id, branch, request, run, action }) => {
                         self.agent_action(peer, id, branch, request, run, action);
                     }
@@ -2877,24 +2899,15 @@ impl Hub {
                             self.recovery.observe(&state, self.manager.as_deref());
                         }
                         let installation = std::mem::take(&mut state.installation);
-                        if owner.installation != installation
+                        let installation_changed = owner.installation != installation
                             || owner.state.as_ref().is_none_or(|old| {
                                 old.session.id != id || old.session.project != state.session.project
-                            })
-                        {
+                                    || old.session.managed != state.session.managed
+                                    || old.starting != state.starting
+                            });
+                        if installation_changed {
                             owner.installation = installation;
                             owner.installation_epoch.fetch_add(1, Ordering::Relaxed);
-                            if installation && let Some(manager) = &self.manager {
-                                owner.send(
-                                    BridgeMessage::Installation {
-                                        id: &id,
-                                        executable: manager.executable(),
-                                        launch: manager.workspace(&state.session.project).is_some(),
-                                        handoffs: self.tasks.enabled() && manager.approved_project(&state.session.project).is_some(),
-                                    }
-                                    .encode(),
-                                );
-                            }
                         }
                         let new_journal = (state.journal_revision.is_some() || active_checkpoint(&state))
                             && owner.state.as_ref().is_none_or(|old| {
@@ -2969,6 +2982,9 @@ impl Hub {
                             self.refresh();
                         }
                         self.owners.insert(id.clone(), peer);
+                        if installation_changed {
+                            self.offer_installation(peer);
+                        }
                         self.sync_idle_clock(peer, idle_activity);
                         if scan_for_journal {
                             self.refresh();
@@ -2988,7 +3004,7 @@ impl Hub {
                         if file_scope_changed || changed {
                             self.prune_downloads();
                         }
-                        if changed {
+                        if changed || installation_changed {
                             self.publish_list();
                         }
                         if overview_changed {
@@ -4600,6 +4616,7 @@ mod tests {
             revision: "owner".into(),
             cloneable: false,
             installation: false,
+            rollout_capable: false,
             journal_revision: None,
             clone_checkpoint: false,
             sleep_capable: false,
@@ -8405,7 +8422,7 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
                 // Do not yield to the first scan before the bridge publishes.
                 assert!(hub.borrow_mut().receive(bridge, &state_frame(&state())));
                 let first = file_response(&mut reader, "type", "list").await;
-                let Server::List { sessions } = first else {
+                let Server::List { sessions, .. } = first else {
                     panic!("expected a catalog");
                 };
                 assert!(sessions.iter().any(|s| s.id == "a" && s.live));
@@ -8431,7 +8448,7 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
                 hub.borrow_mut().join(Role::Client, tx);
                 assert!(matches!(
                     file_response(&mut first, "type", "list").await,
-                    Server::List { sessions } if sessions.is_empty()
+                    Server::List { sessions, .. } if sessions.is_empty()
                 ));
 
                 for id in ["split", "background"] {
@@ -8447,13 +8464,13 @@ printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS"
                 let bridge = hub.borrow_mut().join(Role::Bridge, tx);
                 assert!(hub.borrow_mut().receive(bridge, &state_frame(&state())));
 
-                let Server::List { sessions } = file_response(&mut first, "type", "list").await
+                let Server::List { sessions, .. } = file_response(&mut first, "type", "list").await
                 else {
                     panic!("expected a catalog");
                 };
                 assert!(sessions.iter().any(|s| s.id == "a" && s.live));
 
-                let Server::List { sessions } = file_response(&mut second, "type", "list").await
+                let Server::List { sessions, .. } = file_response(&mut second, "type", "list").await
                 else {
                     panic!("expected a catalog");
                 };

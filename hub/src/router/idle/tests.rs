@@ -33,6 +33,7 @@ impl Fixture {
         fs::write(&journal, format!("{header}\n")).unwrap();
         fs::write(&launcher, r#"#!/bin/sh
 case "$2" in
+    rollout-capability) test -f "${0%/*}/capable" && printf 'arbalest-rollout-v1\n' ;;
     check) printf '{"result":"%s/bucket"}\n' "$OMP_COMPANION_MANAGED_SESSIONS" ;;
     resume|recover) printf '%s\n' "$3" >> "${0%/*}/launches"; printf '{"result":"%s"}\n' "$3" ;;
     *) exit 1 ;;
@@ -167,6 +168,146 @@ async fn recover(hub: &Rc<RefCell<Hub>>) {
             time::sleep(Duration::from_millis(5)).await;
         }
     }).await.expect("managed recovery did not settle");
+}
+
+async fn installation(rx: &mut mpsc::Receiver<Utf8Bytes>) -> Value {
+    let notice = frame(rx, |f| f["type"] == "installation").await;
+    assert!(notice["rollout"].is_string());
+    notice["rollout"].clone()
+}
+
+fn progress(hub: &Rc<RefCell<Hub>>) -> Value {
+    let h = hub.borrow();
+    json!(h.recovery.rollout_inventory(&h.owners))[0].clone()
+}
+
+#[tokio::test]
+async fn rollout_requires_a_fresh_worker_report_and_keeps_failures_across_hub_restarts() {
+    LocalSet::new().run_until(async {
+        let f = Fixture::new(false);
+        let hub = f.recovering();
+        let (_grant, watch) = watch::channel(());
+        let (_paired, mut private) = reader(&hub, Some(watch)).await;
+        let (_other, mut public) = reader(&hub, None).await;
+        let mut live = f.live(&hub);
+        live["state"]["installation"] = true.into();
+        live["state"]["rolloutCapable"] = true.into();
+        let (owner, mut terminal) = bridge(&hub, live.clone());
+        let first = installation(&mut terminal).await;
+        let report = |request: &Value, status: &str| json!({"type":"upgrade","id":"a","request":request,"status":status});
+        send(&hub, owner, report(&first, "jobs"));
+        let paired = frame(&mut private, |v| v["rollout"][0]["status"] == "jobs").await;
+        assert_eq!(paired["rollout"], json!([{"id":"a","status":"jobs","failed":false}]));
+        assert!(!paired.to_string().contains(f.launcher.to_str().unwrap()));
+        while let Ok(text) = public.try_recv() {
+            assert!(!text.contains("rollout"));
+        }
+        time::pause();
+        tokio::task::yield_now().await;
+        advance(11).await;
+        let retry = installation(&mut terminal).await;
+        send(&hub, owner, report(&first, "current"));
+        assert_eq!(progress(&hub)["status"], "jobs");
+        send(&hub, owner, report(&retry, "failed"));
+        send(&hub, owner, report(&retry, "failed"));
+        assert_eq!(progress(&hub)["failed"], false);
+        // Drop the next two replies. A reporting worker must never get a
+        // legacy sleep request, even if all reports are lost.
+        for seconds in [11, 21, 41] {
+            tokio::task::yield_now().await;
+            advance(seconds).await;
+            assert_eq!(serde_json::from_str::<Value>(&terminal.try_recv().unwrap()).unwrap()["type"], "installation");
+        }
+        time::resume();
+        assert_eq!(progress(&hub)["failed"], true);
+        drop(hub);
+        let hub = f.recovering();
+        let (owner, mut terminal) = bridge(&hub, live.clone());
+        let fresh = installation(&mut terminal).await;
+        assert_eq!(progress(&hub)["failed"], true);
+        send(&hub, owner, report(&retry, "current"));
+        assert_eq!(progress(&hub)["failed"], true);
+        send(&hub, owner, report(&fresh, "current"));
+        assert_eq!(progress(&hub), json!({"id":"a","status":"current","failed":false}));
+        hub.borrow_mut().leave(owner);
+        let (owner, mut terminal) = bridge(&hub, live);
+        let next = installation(&mut terminal).await;
+        send(&hub, owner, report(&fresh, "current"));
+        assert_eq!(progress(&hub)["status"], "pending");
+        send(&hub, owner, report(&next, "current"));
+        recover(&hub).await;
+        assert!(f.launches().is_empty());
+    }).await;
+}
+
+#[tokio::test]
+async fn rollout_migrates_idle_legacy_once_without_a_client_or_sleep_marker() {
+    LocalSet::new().run_until(async {
+        let f = Fixture::new(false);
+        fs::write(f.profile.join("capable"), "").unwrap();
+        let hub = f.recovering();
+        let mut live = f.live(&hub);
+        live["state"]["installation"] = true.into();
+        let mut blocked = live.clone();
+        blocked["state"]["controls"]["ownerWaiting"] = true.into();
+        let (owner, mut terminal) = bridge(&hub, blocked);
+        installation(&mut terminal).await;
+        recover(&hub).await;
+        assert_eq!(progress(&hub)["status"], "dialog");
+        let mut queued = live.clone();
+        queued["state"]["controls"]["queue"] = json!(["pending"]);
+        send(&hub, owner, queued);
+        recover(&hub).await;
+        assert_eq!(progress(&hub)["status"], "input");
+        send(&hub, owner, live);
+        recover(&hub).await;
+        let sleep = frame(&mut terminal, |f| f["type"] == "sleep").await;
+        assert_eq!(sleep["branch"], "head");
+        send(&hub, owner, json!({"type":"result","id":"a","request":sleep["request"]}));
+        assert_eq!(progress(&hub)["status"], "restarting");
+        assert!(f.launches().is_empty(), "the old writer has not disconnected");
+        hub.borrow_mut().leave(owner);
+        drop(hub);
+        let hub = f.recovering();
+        recover(&hub).await;
+        assert_eq!(f.launches(), "a\n");
+        let manager = hub.borrow().manager.clone().unwrap();
+        assert!(!manager.sleeping(f.project.to_str().unwrap(), "a").unwrap());
+    }).await;
+}
+
+#[tokio::test]
+async fn rollout_does_not_suspend_for_an_old_target_or_over_a_stop_or_sleep() {
+    LocalSet::new().run_until(async {
+        for case in ["unsupported", "stopped", "sleeping", "uncertain"] {
+            let f = Fixture::new(false);
+            let hub = f.recovering();
+            let manager = hub.borrow().manager.clone().unwrap();
+            let cwd = f.project.to_str().unwrap();
+            if case != "unsupported" {
+                fs::write(f.profile.join("capable"), "").unwrap();
+                if case == "stopped" {
+                    manager.record_stop(cwd, "a").unwrap();
+                } else {
+                    let marker = manager.reserve_sleep(cwd, "a").unwrap().unwrap();
+                    if case == "sleeping" { marker.finish(true).unwrap(); }
+                }
+            }
+            let mut live = f.live(&hub);
+            live["state"]["installation"] = true.into();
+            let (_owner, mut terminal) = bridge(&hub, live);
+            recover(&hub).await;
+            recover(&hub).await;
+            time::timeout(Duration::from_secs(3), async {
+                while hub.borrow().sleep_in_flight("a") { time::sleep(Duration::from_millis(5)).await; }
+            }).await.unwrap();
+            assert_eq!(progress(&hub)["status"], "failed", "{case}");
+            while let Ok(text) = terminal.try_recv() {
+                assert_ne!(serde_json::from_str::<Value>(&text).unwrap()["type"], "sleep", "{case}");
+            }
+            assert!(f.launches().is_empty());
+        }
+    }).await;
 }
 
 #[tokio::test]

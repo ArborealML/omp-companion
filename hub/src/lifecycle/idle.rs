@@ -94,6 +94,20 @@ impl Manager {
         Ok(!self.stopped(cwd, id)?)
     }
 
+    // A rollout keeps the running intent. Never write, clear, or override
+    // an intentional sleep (even one whose acknowledgment was lost).
+    pub(crate) fn reserve_migration(&self, cwd: &str, id: &str) -> io::Result<Option<SleepReservation>> {
+        if self.ordinary_project(cwd).is_none()
+            || self.stopped(cwd, id)?
+            || Self::has_stop_marker(&self.pending_sleep_marker(cwd, id)?)?
+            || Self::has_stop_marker(&self.sleep_marker(cwd, id)?)?
+            || canonicalize(&self.launcher)? != self.omp
+        {
+            return Ok(None);
+        }
+        Ok(Some(SleepReservation(None)))
+    }
+
     pub(crate) fn reserve_sleep(
         &self,
         cwd: &str,
